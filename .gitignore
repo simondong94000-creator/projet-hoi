@@ -1,0 +1,12 @@
+data/
+checkpoints/
+weights/
+outputs/
+runs/
+wandb/
+__pycache__/
+*.pt
+*.pth
+.venv/
+venv/
+.DS_Store
