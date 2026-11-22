@@ -1,0 +1,18 @@
+# One configuration for every video (README §4).
+data_dir: data
+work_dir: work            # intermediate outputs (masks, depth, intrinsics); not submitted
+results_dir: results
+prompts: main/prompts.json  # manual SAM3 point prompts (allowed by README §4)
+seed: 0
+
+masks:
+  dilate_px: 0            # optional dilation of the saved masks
+
+geometry:
+  moge_model: Ruicheng/moge-3-vitl   # or Ruicheng/moge-3-vitg (bigger, slower)
+  num_fov_frames: 16      # frames used to estimate the (fixed) camera field of view
+  batch_size: 4
+  use_fp16: true
+  refine_steps: 3
+  num_ref_frames: 30      # frames used to build the static-background reference depth
+  bg_dilate_px: 15        # keep background pixels this far away from the hand/object masks
