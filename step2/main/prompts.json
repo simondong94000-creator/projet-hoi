@@ -1,9 +1,0 @@
-{
-  "_comment": "Manual SAM3 point prompts (README §4 allows them). Fill with tools/pick_prompts.py. label 1 = positive click, 0 = negative click. Coordinates in pixels.",
-  "easy_01": {
-    "sam3": [
-      {"frame": 0, "target": "hand",   "points": [[0, 0]], "labels": [1]},
-      {"frame": 0, "target": "object", "points": [[0, 0]], "labels": [1]}
-    ]
-  }
-}
