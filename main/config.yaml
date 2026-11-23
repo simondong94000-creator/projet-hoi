@@ -16,3 +16,18 @@ geometry:
   refine_steps: 3
   num_ref_frames: 30      # frames used to build the static-background reference depth
   bg_dilate_px: 15        # keep background pixels this far away from the hand/object masks
+
+hand:
+  haptic_dir: submodules/haptic
+  haptic_ckpt: output/release/mix_all/checkpoints/last.ckpt   # relative to haptic_dir
+  min_mask_px: 50         # a frame whose hand mask is smaller is treated as "hand not detected"
+  box_scale: 1.3          # HaPTIC uses 1.5 for a keypoint box; a silhouette box is a bit larger
+  box_smooth: 5           # moving-average window (frames) on the hand box
+  align_to_depth: true    # move the hand along the camera rays so it agrees with MoGe depth
+
+object:
+  sam3d_dir: submodules/sam-3d-objects
+  sam3d_config: checkpoints/hf/pipeline.yaml   # relative to sam3d_dir
+  sam3d_seed: 42
+  max_faces: 9000         # README: at most 10,000 faces
+  remesh_resolution: 96   # voxels along the longest side when the mesh must be closed by remeshing
