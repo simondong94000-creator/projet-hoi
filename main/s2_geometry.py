@@ -53,7 +53,9 @@ def intrinsics_from_fov(fov_x_deg, H, W):
 @torch.inference_mode()
 def predict_depth(model, paths, fov_x, gcfg, device, out_path):
     H, W = common.read_rgb(paths[0]).shape[:2]
-    depth = np.lib.format.open_memmap(out_path, mode="w+", dtype=np.float16, shape=(len(paths), H, W))
+    # in RAM (<0.5 GB per video), not a memmap: writing a memmap on Runpod's network volume
+    # (/workspace) crashes with "Bus error"; the file is written once at the end with np.save
+    depth = np.zeros((len(paths), H, W), np.float16)
     bs = gcfg["batch_size"]
     for s in range(0, len(paths), bs):
         batch = torch.stack([to_tensor(common.read_rgb(p), device) for p in paths[s:s + bs]])
@@ -62,7 +64,6 @@ def predict_depth(model, paths, fov_x, gcfg, device, out_path):
         d = out["depth"].float()
         d = torch.where(out["mask"].bool() & torch.isfinite(d), d, torch.zeros_like(d))
         depth[s:s + len(batch)] = d.cpu().numpy().astype(np.float16)
-    depth.flush()
     return depth
 
 
@@ -92,7 +93,6 @@ def stabilize_scale(depth, masks, gcfg):
     scales /= np.median(scales)
     for t in range(F):
         depth[t] = (depth[t].astype(np.float32) * scales[t]).astype(np.float16)
-    depth.flush()
     return scales
 
 
@@ -124,6 +124,7 @@ def main():
 
         depth = predict_depth(model, paths, fov_x, gcfg, device, os.path.join(wd, "depth.npy"))
         scales = stabilize_scale(depth, common.load_masks(mask_path), gcfg)
+        np.save(os.path.join(wd, "depth.npy"), depth)
         np.save(os.path.join(wd, "depth_scale.npy"), scales)
         print(f"{vid}: fov_x={fov_x:.1f} deg (spread {np.std(fovs):.1f}), fx={K[0, 0]:.0f}px, "
               f"depth scale correction in [{scales.min():.3f}, {scales.max():.3f}]")
