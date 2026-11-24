@@ -7,3 +7,6 @@
 [submodule "submodules/haptic"]
 	path = submodules/haptic
 	url = https://github.com/judyye/haptic
+[submodule "submodules/sam-3d-objects"]
+	path = submodules/sam-3d-objects
+	url = https://github.com/facebookresearch/sam-3d-objects
