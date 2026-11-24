@@ -50,7 +50,10 @@ run_step() {   # run_step <number> <name> <output file> <python> <script>
   say "step $n $name: $vids"
   # an active conda env exports CC/CXX = conda's compiler, which cannot see /usr/include:
   # Triton (MoGe, SAM3) then fails to build its CUDA helper. Run each step with a clean env.
-  env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS -u CONDA_PREFIX \
+  # SAM 3D (conda env) needs CONDA_PREFIX = its own env (it sets CUDA_HOME from it)
+  local prefix=""
+  case $py in */miniforge3/envs/*) prefix="CONDA_PREFIX=$(dirname "$(dirname "$py")")" ;; esac
+  env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS -u CONDA_PREFIX $prefix \
       PATH="$(dirname "$py"):/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin" \
       "$py" "$script" --videos $vids
 }

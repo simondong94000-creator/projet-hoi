@@ -46,9 +46,13 @@ say "environment 1: SAM3 + MoGe (/root/venv)"
 # sam3 pins numpy<2 and MoGe-3 needs numpy>=2: one resolve fails, so install them one after
 # the other (the last one wins numpy>=2; sam3 runs fine with it, as in steps 1-2)
 VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/sam3
-VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/MoGe pyyaml opencv-python-headless scipy
-/root/venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'torch does not see the GPU'" \
-  || VIRTUAL_ENV=/root/venv uv pip install -q --torch-backend=cu128 torch torchvision --reinstall
+# imported by sam3 but missing from its required dependencies
+VIRTUAL_ENV=/root/venv uv pip install -q einops pycocotools psutil pandas scikit-image scikit-learn decord matplotlib
+VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/MoGe pyyaml opencv-python-headless scipy "setuptools<81"   # sam3 imports pkg_resources
+# pin torch (and with it Triton 3.5): the newest Triton (3.9) cannot compile MoGe's FlexGEMM kernels
+# ("Cannot bitcast pointer between different address spaces")
+VIRTUAL_ENV=/root/venv uv pip install -q --torch-backend=cu128 torch==2.9.1 torchvision==0.24.1
+/root/venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'torch does not see the GPU'"
 
 if [ $SKIP_HAPTIC = 0 ]; then
   say "environment 2: HaPTIC (/root/venv_haptic)"
@@ -58,7 +62,7 @@ if [ $SKIP_HAPTIC = 0 ]; then
   uv pip install -q pytorch3d --find-links https://dl.fbaipublicfiles.com/pytorch3d/packaging/wheels/py310_cu121_pyt211/download.html
   grep -v -E "detectron2|mmcv|xtcocotools|chumpy" submodules/haptic/requirements.txt > /tmp/req_haptic.txt
   uv pip install -q -r /tmp/req_haptic.txt
-  uv pip install -q pip setuptools wheel pyyaml scipy imageio-ffmpeg
+  uv pip install -q pip "setuptools<81" wheel pyyaml scipy imageio-ffmpeg
   uv pip install -q --no-build-isolation "git+https://github.com/mattloper/chumpy"
   unset VIRTUAL_ENV
 fi
@@ -70,4 +74,9 @@ ok mano_models/MANO_RIGHT.pkl "runpodctl send it from the Mac into $STORE/mano/"
 ok submodules/haptic/output/release/mix_all/checkpoints/last.ckpt "HaPTIC model: see docs/setup_haptic.md"
 ok submodules/haptic/_DATA/data/mano/MANO_RIGHT.pkl "cp $STORE/mano/MANO_RIGHT.pkl $STORE/haptic_output/_DATA/data/mano/"
 ls "$STORE/work" 2>/dev/null | sed 's/^/  results kept for: /'
-echo -e "\nDone. Remaining by hand: 'huggingface-cli login' (SAM3) and, for step 4a, docs/setup_sam3d.md"
+grep -q "HF_HOME=/root/.cache/huggingface" ~/.bashrc || echo 'export HF_HOME=/root/.cache/huggingface' >> ~/.bashrc
+echo -e "\nDone. Remaining by hand:"
+echo "  1. Hugging Face login (SAM3 weights):"
+echo "     export HF_HOME=/root/.cache/huggingface"
+echo "     /root/venv/bin/python -c 'from huggingface_hub import login; login()'"
+echo "  2. step 4a: nohup bash setup_sam3d.sh > setup_sam3d.log 2>&1 &"

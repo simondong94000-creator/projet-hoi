@@ -41,24 +41,41 @@ def pick_anchor(obj_masks, prompts):
     return int(obj_masks.reshape(len(obj_masks), -1).sum(1).argmax()), "largest object mask"
 
 
-def mesh_to_camera(output, glb):
-    """SAM 3D local mesh -> OpenCV camera frame (meters)."""
+def mesh_candidates(output, glb):
+    """Every plausible reading of SAM 3D's glb in our OpenCV camera frame.
+
+    The exported glb may or may not be rotated "y-up", may or may not already contain the
+    layout (rotation/translation/scale), and the layout lives in PyTorch3D camera axes. Rather
+    than trusting one guess, build all combinations; the caller keeps the one whose silhouette
+    matches the SAM3 mask.
+    """
     from sam3d_objects.utils.visualization.scene_visualizer import SceneVisualizer
 
     V_glb = np.asarray(glb.vertices, dtype=np.float64)
-    gs_xyz = output["gaussian"][0].get_xyz.detach().cpu().numpy()
-    # undo the y-up rotation; check against the Gaussians, which live in the local frame
-    cands = {"undo y-up": V_glb @ A_ZUP_TO_YUP.T, "as is": V_glb}
-    from scipy.spatial import cKDTree
-    kd = cKDTree(gs_xyz)
-    errs = {k: float(np.median(kd.query(v)[0])) for k, v in cands.items()}
-    best = min(errs, key=errs.get)
-    V_local = torch.tensor(cands[best], dtype=torch.float32, device=output["rotation"].device)
+    locals_ = {"undo y-up": V_glb @ A_ZUP_TO_YUP.T, "as is": V_glb, "y-up": V_glb @ A_ZUP_TO_YUP}
+    dev = output["rotation"].device
+    cands = {}
+    for name, V in locals_.items():
+        pc = SceneVisualizer.object_pointcloud(
+            points_local=torch.tensor(V, dtype=torch.float32, device=dev)[None],
+            quat_l2c=output["rotation"], trans_l2c=output["translation"], scale_l2c=output["scale"])
+        P = pc.points_list()[0].detach().cpu().numpy().astype(np.float64)
+        cands[f"{name} + layout, p3d->cv"] = P * mesh_utils.CV_TO_P3D
+        cands[f"{name} + layout, no flip"] = P
+        cands[f"{name}, already placed, p3d->cv"] = V * mesh_utils.CV_TO_P3D
+        cands[f"{name}, already placed, no flip"] = V
+    return cands
 
-    pc = SceneVisualizer.object_pointcloud(points_local=V_local[None], quat_l2c=output["rotation"],
-                                           trans_l2c=output["translation"], scale_l2c=output["scale"])
-    V_p3d = pc.points_list()[0].detach().cpu().numpy()
-    return V_p3d * mesh_utils.CV_TO_P3D, best, errs     # p3d -> OpenCV (same flip both ways)
+
+def pick_candidate(cands, faces, K, mask):
+    scores = {}
+    for name, V in cands.items():
+        if np.median(V[:, 2]) <= 0:              # behind the camera
+            scores[name] = 0.0
+            continue
+        scores[name] = float(mesh_utils.iou(mesh_utils.silhouette(V, faces, K, mask.shape), mask))
+    best = max(scores, key=scores.get)
+    return best, scores
 
 
 def main():
@@ -95,8 +112,10 @@ def main():
         glb = output["glb"]
         if isinstance(glb, trimesh.Scene):
             glb = glb.dump(concatenate=True)
-        V_cam, frame_used, errs = mesh_to_camera(output, glb)
-        raw = trimesh.Trimesh(V_cam, np.asarray(glb.faces), process=False)
+        faces = np.asarray(glb.faces)
+        cands = mesh_candidates(output, glb)
+        frame_used, scores = pick_candidate(cands, faces, K, mask)
+        raw = trimesh.Trimesh(cands[frame_used], faces, process=False)
         raw.export(os.path.join(wd, "object_raw.ply"))
 
         mesh = mesh_utils.clean_mesh(raw, ocfg["max_faces"], ocfg["remesh_resolution"])
@@ -106,15 +125,20 @@ def main():
         mesh.vertices -= c                              # object frame: camera axes, centroid at 0
         mesh.export(os.path.join(wd, "object_mesh.ply"))
 
+        d_mask = depth[mask].astype(np.float32)
+        moge_z = float(np.median(d_mask[d_mask > 0])) if (d_mask > 0).any() else float("nan")
         size = mesh.extents
         info = {"frame": t, "frame_choice": how, "R": np.eye(3).tolist(), "t": c.tolist(),
                 "iou": float(score), "extents_m": size.tolist(), "faces": int(len(mesh.faces)),
-                "watertight": bool(mesh.is_watertight), "glb_axes": frame_used, "glb_axes_err": errs}
+                "watertight": bool(mesh.is_watertight), "glb_axes": frame_used, "candidate_iou": scores, "moge_depth_in_mask": moge_z}
         with open(os.path.join(wd, "object_anchor.json"), "w") as f:
             json.dump(info, f, indent=1)
         print(f"{vid}: anchor frame {t} ({how}) | size {size[0]*100:.1f} x {size[1]*100:.1f} x "
               f"{size[2]*100:.1f} cm | {len(mesh.faces)} faces, closed={mesh.is_watertight} | "
-              f"IoU with mask {score:.2f} | depth {c[2]:.2f} m | axes '{frame_used}'")
+              f"IoU with mask {score:.2f} | depth {c[2]:.2f} m (MoGe in mask {moge_z:.2f} m) | axes '{frame_used}'")
+        if score < 0.5:
+            print("   WARNING low IoU; candidate IoUs: "
+                  + ", ".join(f"{k}={v:.2f}" for k, v in sorted(scores.items(), key=lambda x: -x[1])[:4]))
 
 
 if __name__ == "__main__":

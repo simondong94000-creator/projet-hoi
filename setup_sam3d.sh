@@ -22,7 +22,7 @@ export UV_CACHE_DIR=/root/.cache/uv
 # that exhausts the memory (OOM). Limit the parallel jobs (override: MAX_JOBS=2 bash setup_sam3d.sh)
 export MAX_JOBS=${MAX_JOBS:-4}
 # SAM 3D needs exactly torch 2.5.1 and numpy<2 (kaolin): forbid later installs from replacing them
-printf "torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\nnumpy<2\nsetuptools<81\n" > /root/sam3d_constraints.txt
+printf "torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\nnumpy<2\nsetuptools<81\nhuggingface_hub<1.0\n" > /root/sam3d_constraints.txt
 export PIP_CONSTRAINT=/root/sam3d_constraints.txt
 export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu121"   # no pypi.ngc.nvidia.com (unreachable)
 say() { echo -e "\n=== $(date +%H:%M) $1"; }
@@ -37,8 +37,8 @@ if [ ! -x /root/miniforge3/bin/conda ]; then
   bash /tmp/mf.sh -b -p /root/miniforge3
 fi
 source /root/miniforge3/bin/activate
-command -v uv > /dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
 export PATH="$HOME/.local/bin:$PATH"
+command -v uv > /dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
 
 if [ ! -x "$ENV/bin/python" ] && [ -f "$PACK" ]; then
   say "FAST PATH: unpacking the saved environment $PACK"
@@ -47,7 +47,7 @@ if [ ! -x "$ENV/bin/python" ] && [ -f "$PACK" ]; then
 fi
 
 [ -x "$ENV/bin/python" ] || { say "conda environment (official file)"; mamba env create -f "$SDIR/environments/default.yml"; }
-conda activate sam3d-objects
+conda activate "$ENV"          # by path: works even if conda does not list the env by name
 cd "$SDIR"
 pip install -q -e . --no-deps          # the sam3d_objects package itself (not kept in the saved file)
 
@@ -57,12 +57,25 @@ has torch && "$ENV/bin/python" -c "import torch; assert torch.__version__.starts
       --index-url https://download.pytorch.org/whl/cu121; }
 # --no-deps: its own dependencies (peft, ...) would pull the newest torch; [dev] installs them pinned
 has auto_gptq || { say "auto_gptq"; BUILD_CUDA_EXT=0 pip install --no-build-isolation --no-deps auto_gptq==0.7.1; }
-[ -f "$ENV/.done_dev" ] || { say "requirements [dev]"; pip install -e '.[dev]' && touch "$ENV/.done_dev"; }
+# uv instead of pip for the two big requirement sets: pip backtracks through every version
+# (e.g. ~30 huggingface_hub 1.x releases) for many minutes; uv resolves them in seconds
+# nvidia-pyindex only rewrites pip's config to add pypi.ngc.nvidia.com (unreachable here) and
+# fails to build under uv: drop it with an override whose marker never matches
+echo 'nvidia-pyindex ; sys_platform == "never"' > /root/sam3d_overrides.txt
+UVP="uv pip install --python $ENV/bin/python --constraint /root/sam3d_constraints.txt --override /root/sam3d_overrides.txt --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu121"
+[ -f "$ENV/.done_dev" ] || { say "requirements [dev] (uv)"; $UVP -e '.[dev]' && touch "$ENV/.done_dev"; }
 pip config unset global.extra-index-url 2> /dev/null || true        # nvidia-pyindex re-adds ngc
 has pytorch3d || { say "pytorch3d (compiles, 10-30 min, MAX_JOBS=$MAX_JOBS)"; pip install -e '.[p3d]'; }
-[ -f "$ENV/.done_inference" ] || { say "requirements [inference]";
-  PIP_FIND_LINKS="https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html" pip install -e '.[inference]' \
-  && touch "$ENV/.done_inference"; }
+# check the packages themselves, not a marker file: kaolin must come from NVIDIA's wheel page
+# (the PyPI "kaolin" is an empty placeholder)
+KAOLIN_LINKS=https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html
+has kaolin || { say "kaolin 0.17.0 (prebuilt wheel)"; pip install kaolin==0.17.0 -f $KAOLIN_LINKS; }   # with its deps; PIP_CONSTRAINT keeps torch/numpy
+# gsplat imports torch in its setup.py: build it with pip WITHOUT isolation (sees our torch).
+# BUILD_NO_CUDA=1: no CUDA compile now, gsplat compiles its kernels on first use (JIT)
+GSPLAT="gsplat @ git+https://github.com/nerfstudio-project/gsplat.git@2323de5905d5e90e035f792fe65bad0fedd413e7"
+has gsplat || { say "gsplat"; BUILD_NO_CUDA=1 pip install --no-build-isolation --no-deps "$GSPLAT"; }
+# rest of requirements.inference.txt, named directly: '-e .[inference]' would make uv rebuild gsplat
+has gradio && has seaborn || { say "seaborn + gradio (uv)"; $UVP seaborn==0.13.2 gradio==5.49.0; }
 [ -f "$ENV/.done_hydra" ] || { say "hydra patch"; ./patching/hydra && touch "$ENV/.done_hydra"; }
 pip install -q "setuptools<81" pyyaml trimesh scikit-image fast-simplification scipy \
     "huggingface_hub[cli]<1.0" hf_transfer conda-pack   # Runpod sets HF_HUB_ENABLE_HF_TRANSFER=1
@@ -70,7 +83,9 @@ pip install -q "setuptools<81" pyyaml trimesh scikit-image fast-simplification s
 say "numpy < 2 (kaolin is compiled against numpy 1)"
 python -c "import numpy, sys; sys.exit(int(numpy.__version__ >= '2'))" \
   || pip install "numpy<2" opencv-python==4.9.0.80
+# removing opencv-python-headless also deletes the shared cv2/ folder: reinstall opencv-python after
 pip uninstall -y -q opencv-python-headless 2> /dev/null || true
+has cv2 || pip install --force-reinstall --no-deps opencv-python==4.9.0.80
 say "import check (before saving anything)"
 python -c "import torch, pytorch3d, kaolin, numpy; print('torch', torch.__version__, '| numpy', numpy.__version__, '| GPU', torch.cuda.is_available())"
 
@@ -88,7 +103,10 @@ mkdir -p checkpoints && ln -sfn "$STORE/sam3d-download/checkpoints" checkpoints/
 if [ ! -f "$PACK" ]; then
   say "saving the finished environment to $PACK (for the next restarts)"
   mkdir -p "$STORE/envs"
-  "$ENV/bin/conda-pack" -p "$ENV" --format tar --ignore-editable-packages --ignore-missing-files -o "$PACK"   # pip-installed tool, straight to /workspace
+  # conda-pack writes to /tmp then moves the file with its timestamps, which /workspace refuses:
+  # pack locally, then a plain cp (no metadata) to /workspace
+  "$ENV/bin/conda-pack" -p "$ENV" --format tar --ignore-editable-packages --ignore-missing-files -o /root/sam3d-objects.tar
+  cp /root/sam3d-objects.tar "$PACK.part" && mv "$PACK.part" "$PACK" && rm -f /root/sam3d-objects.tar
 fi
 
 say "check"

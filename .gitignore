@@ -14,3 +14,11 @@ data
 mano_models/
 *.zip
 Miniforge3-*.sh*
+*.log
+/work
+/data
+check_*.jpg
+check_*.mp4
+check_*.png
+*.log
+*.tar
