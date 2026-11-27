@@ -12,6 +12,7 @@ REPO=$(pwd)
 STORE=/workspace/hoi_data
 SKIP_HAPTIC=0; [ "$1" = "--skip-haptic" ] && SKIP_HAPTIC=1
 export UV_CACHE_DIR=/root/.cache/uv
+grep -q UV_CACHE_DIR ~/.bashrc || echo 'export UV_CACHE_DIR=/root/.cache/uv' >> ~/.bashrc
 say() { echo -e "\n=== $1"; }
 
 say "system packages"
@@ -48,10 +49,11 @@ say "environment 1: SAM3 + MoGe (/root/venv)"
 VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/sam3
 # imported by sam3 but missing from its required dependencies
 VIRTUAL_ENV=/root/venv uv pip install -q einops pycocotools psutil pandas scikit-image scikit-learn decord matplotlib
-VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/MoGe pyyaml opencv-python-headless scipy "setuptools<81"   # sam3 imports pkg_resources
+VIRTUAL_ENV=/root/venv uv pip install -q -e submodules/MoGe pyyaml opencv-python-headless scipy trimesh "setuptools<81"   # sam3 imports pkg_resources
 # pin torch (and with it Triton 3.5): the newest Triton (3.9) cannot compile MoGe's FlexGEMM kernels
 # ("Cannot bitcast pointer between different address spaces")
-VIRTUAL_ENV=/root/venv uv pip install -q --torch-backend=cu128 torch==2.9.1 torchvision==0.24.1
+VIRTUAL_ENV=/root/venv uv pip install -q --torch-backend=cu128 torch==2.9.1 torchvision==0.24.1 triton==3.5.1
+rm -rf ~/.triton/cache
 /root/venv/bin/python -c "import torch; assert torch.cuda.is_available(), 'torch does not see the GPU'"
 
 if [ $SKIP_HAPTIC = 0 ]; then
@@ -62,7 +64,7 @@ if [ $SKIP_HAPTIC = 0 ]; then
   uv pip install -q pytorch3d --find-links https://dl.fbaipublicfiles.com/pytorch3d/packaging/wheels/py310_cu121_pyt211/download.html
   grep -v -E "detectron2|mmcv|xtcocotools|chumpy" submodules/haptic/requirements.txt > /tmp/req_haptic.txt
   uv pip install -q -r /tmp/req_haptic.txt
-  uv pip install -q pip "setuptools<81" wheel pyyaml scipy imageio-ffmpeg
+  uv pip install -q pip "setuptools<81" wheel pyyaml scipy imageio-ffmpeg matplotlib einops trimesh smplx
   uv pip install -q --no-build-isolation "git+https://github.com/mattloper/chumpy"
   unset VIRTUAL_ENV
 fi
