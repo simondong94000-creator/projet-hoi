@@ -22,3 +22,4 @@ check_*.mp4
 check_*.png
 *.log
 *.tar
+/results

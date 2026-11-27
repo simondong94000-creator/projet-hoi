@@ -3,7 +3,7 @@
 #
 #   bash run_all.sh                          # every video, every step, skips what is already done
 #   bash run_all.sh easy_01 hard_02          # only these videos
-#   bash run_all.sh --from 3                 # start at step 3 (1 masks, 2 geometry, 3 hand, 4 object mesh)
+#   bash run_all.sh --from 3                 # start at step 3 (1 masks, 2 geometry, 3 hand, 4 object mesh, 5 object pose, 6 hand-object, 7 export)
 #   bash run_all.sh --only 2                 # only step 2
 #   bash run_all.sh --force easy_01          # recompute even if the outputs exist
 #   nohup bash run_all.sh > run_all.log 2>&1 &   # in the background
@@ -12,6 +12,9 @@
 #   steps 1-2  /root/venv          (SAM3, MoGe)
 #   step 3     /root/venv_haptic   (HaPTIC)
 #   step 4     conda sam3d-objects (SAM 3D Objects)
+#   step 5     /root/venv          (object pose tracking, plain torch)
+#   step 6     /root/venv_haptic   (hand-object optimisation: contact + penetration, needs smplx)
+#   step 7     /root/venv_haptic   (export to results/, needs smplx)
 set -e
 cd "$(dirname "$0")"
 # Runpod sets HF_HOME=/workspace/.cache/huggingface; downloads there end up truncated (0-byte
@@ -36,7 +39,9 @@ want() { [ -n "$ONLY" ] && [ "$ONLY" = "$1" ] && return 0; [ -z "$ONLY" ] && [ "
 todo() {
   local out=$1 v list=()
   for v in "${VIDEOS[@]}"; do
-    if [ $FORCE = 1 ] || [ ! -f "work/$v/$out" ]; then list+=("$v"); fi
+    local f="work/$v/$out"
+    # the export is cheap and must follow any change upstream: always redo it
+    if [ $FORCE = 1 ] || [ "$out" = "RESULT" ] || [ ! -f "$f" ]; then list+=("$v"); fi
   done
   echo "${list[@]}"
 }
@@ -62,11 +67,14 @@ run_step 1 masks      masks.npz         /root/venv/bin/python        main/s1_mas
 run_step 2 geometry   depth.npy         /root/venv/bin/python        main/s2_geometry.py
 run_step 3 hand       hand.npz          /root/venv_haptic/bin/python main/s3_hand.py
 run_step 4 object     object_mesh.ply   /root/miniforge3/envs/sam3d-objects/bin/python main/s4a_object_mesh.py
+run_step 5 objpose    object_pose.npz   /root/venv/bin/python        main/s4b_object_pose.py
+run_step 6 handobj    hand_object.npz   /root/venv_haptic/bin/python main/s5_hand_object.py
+run_step 7 export     RESULT            /root/venv_haptic/bin/python main/s6_export.py
 
 say "summary"
 for v in "${VIDEOS[@]}"; do
   line="  $v:"
-  for f in masks.npz depth.npy hand.npz object_mesh.ply; do
+  for f in masks.npz depth.npy hand.npz object_mesh.ply object_pose.npz; do
     [ -f "work/$v/$f" ] && line="$line  $f" || line="$line  (no $f)"
   done
   echo "$line"

@@ -31,3 +31,31 @@ object:
   sam3d_seed: 42
   max_faces: 9000         # README: at most 10,000 faces
   remesh_resolution: 96   # voxels along the longest side when the mesh must be closed by remeshing
+
+track:
+  num_points: 1500        # surface points sampled on the object mesh
+  iters: 60               # optimisation steps per frame
+  lr_rot: 0.01            # Adam learning rate, axis-angle (rad)
+  lr_trans: 0.003         # Adam learning rate, translation (m)
+  w_out: 1.0              # points must fall inside (object mask U hand mask)
+  w_cover: 1.0            # visible object pixels must be covered by the projected mesh
+  w_depth: 1.0            # visible surface must agree with MoGe depth
+  w_smooth_rot: 1.0       # rotation change vs. previous frame (tested: 50 is far too stiff)
+  w_smooth_trans: 5.0     # translation change vs. previous frame
+  depth_sigma: 0.02       # Geman-McClure scale for the depth residual (m)
+  min_visible_px: 150     # below this, the object is "hidden": keep the previous pose
+  allowed_dilate_px: 3
+  relocalize_iou: 0.6      # below this IoU after the fit, restart from several rotations
+  relocalize_random: 6     # random restarts, on top of the three 180 deg flips
+
+hoi:
+  contact_dilate_px: 7
+  contact_min_px: 40
+  contact_k: 20
+  w_pen: 10.0
+  w_contact: 1.0
+  w_lat: 0.3
+  w_depth: 0.005
+  w_along: 0.05
+  w_smooth: 5.0
+  iters: 400
