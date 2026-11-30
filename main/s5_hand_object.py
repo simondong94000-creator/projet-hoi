@@ -41,6 +41,7 @@ DEFAULTS = {
     "pen_margin_cm": 0.2,     # tolerated penetration
     "w_pen": 10.0, "w_contact": 1.0, "w_lat": 0.3, "w_depth": 0.005, "w_along": 0.05, "w_smooth": 5.0,
     "iters": 400, "lr": 0.005,
+    "move_object": False,     # True: the object also slides along its ray per frame (costs Object score)
 }
 
 
@@ -115,10 +116,10 @@ def interaction_stats(sdf, Vh, R, T, contact, k):
 def optimise(sdf, Vh, R, T, contact, p, device):
     F = len(T)
     c = torch.zeros(3, device=device, requires_grad=True)       # hand offset (m)
-    a = torch.zeros(F, device=device, requires_grad=True)       # object slide along its ray (m)
+    a = torch.zeros(F, device=device, requires_grad=bool(p["move_object"]))   # object slide (m)
     ray = T / torch.linalg.norm(T, dim=1, keepdim=True)
     cmask = torch.as_tensor(contact, device=device)
-    opt = torch.optim.Adam([c, a], lr=p["lr"])
+    opt = torch.optim.Adam([c, a] if p["move_object"] else [c], lr=p["lr"])
     for _ in range(p["iters"]):
         opt.zero_grad()
         T2 = T + a[:, None] * ray

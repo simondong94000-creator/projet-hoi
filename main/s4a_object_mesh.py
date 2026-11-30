@@ -7,7 +7,9 @@ Runs in the SAM 3D Objects environment (see docs/setup_sam3d.md).
 
 Per video:
   1. anchor frame: "sam3d_frame" in main/prompts.json if given (manual frame choice is allowed,
-     README §4), otherwise the frame where the object mask is largest (least occluded);
+     README §4), otherwise the frame where the object mask is largest (least occluded); with
+     object.anchor_trials = N > 1, N frames are tried and the mesh whose silhouette best matches
+     the SAM3 mask is kept;
   2. SAM 3D Objects on that image + object mask, WITH our MoGe point map, so that the predicted
      layout (rotation, translation, scale) is metric and in our camera frame;
   3. mesh moved into the camera frame of the anchor frame, cleaned (one closed surface,
@@ -35,10 +37,64 @@ import mesh_utils
 A_ZUP_TO_YUP = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float64)
 
 
-def pick_anchor(obj_masks, prompts):
+def pick_anchor(obj_masks, hand_masks, prompts, near_px=25):
+    """Anchor frame for SAM 3D: the object must be fully visible, i.e. not touched by the hand.
+
+    Among frames where the object mask stays more than near_px pixels away from the hand mask,
+    take the one with the largest object mask (closest view). If the hand is always near the
+    object, fall back to the largest mask. "sam3d_frame" in prompts.json overrides (README §4).
+    """
+    import cv2
     if "sam3d_frame" in prompts:
         return int(prompts["sam3d_frame"]), "manual"
-    return int(obj_masks.reshape(len(obj_masks), -1).sum(1).argmax()), "largest object mask"
+    k = np.ones((2 * near_px + 1, 2 * near_px + 1), np.uint8)
+    area = obj_masks.reshape(len(obj_masks), -1).sum(1).astype(float)
+    free = np.array([not (cv2.dilate(h.astype(np.uint8), k).astype(bool) & o).any()
+                     for o, h in zip(obj_masks, hand_masks)])
+    ok = free & (area > 0.5 * np.median(area[area > 0]))
+    if ok.any():
+        return int(np.where(ok, area, -1).argmax()), "largest unoccluded object mask"
+    return int(area.argmax()), "largest object mask (hand always close)"
+
+
+def anchor_candidates(obj_masks, hand_masks, prompts, n, near_px=25, min_gap=15):
+    """Up to n anchor frames to try: the manual frame (if any), then unoccluded frames with large
+    object masks, at least min_gap frames apart (different views of the object). The final anchor
+    is the trial whose mesh silhouette best matches the SAM3 mask (no ground truth involved)."""
+    import cv2
+    first, how = pick_anchor(obj_masks, hand_masks, prompts, near_px)
+    out = [(first, how)]
+    if n <= 1:
+        return out
+    k = np.ones((2 * near_px + 1, 2 * near_px + 1), np.uint8)
+    area = obj_masks.reshape(len(obj_masks), -1).sum(1).astype(float)
+    free = np.array([not (cv2.dilate(h.astype(np.uint8), k).astype(bool) & o).any()
+                     for o, h in zip(obj_masks, hand_masks)])
+    big = area > 0.5 * np.median(area[area > 0])
+    for pool, label in ((free & big, "unoccluded"), (big, "large mask")):
+        for t in np.argsort(-np.where(pool, area, -1)):
+            if len(out) >= n or not pool[t]:
+                break
+            if all(abs(int(t) - u) >= min_gap for u, _ in out):
+                out.append((int(t), f"trial ({label})"))
+    return out
+
+
+def reconstruct(model, image, mask, depth, K, ocfg):
+    """SAM 3D on one frame -> (clean mesh in the camera frame, raw mesh, axes, candidate IoUs, IoU)."""
+    pointmap = mesh_utils.depth_to_points(depth, K) * mesh_utils.CV_TO_P3D   # SAM 3D wants p3d axes
+    output = model(image, mask, seed=ocfg["sam3d_seed"],
+                   pointmap=torch.tensor(pointmap, dtype=torch.float32))
+    glb = output["glb"]
+    if isinstance(glb, trimesh.Scene):
+        glb = glb.dump(concatenate=True)
+    faces = np.asarray(glb.faces)
+    cands = mesh_candidates(output, glb)
+    frame_used, scores = pick_candidate(cands, faces, K, mask)
+    raw = trimesh.Trimesh(cands[frame_used], faces, process=False)
+    mesh = mesh_utils.clean_mesh(raw, ocfg["max_faces"], ocfg["remesh_resolution"])
+    sil = mesh_utils.silhouette(mesh.vertices, mesh.faces, K, mask.shape)
+    return mesh, raw, frame_used, scores, float(mesh_utils.iou(sil, mask))
 
 
 def mesh_candidates(output, glb):
@@ -99,29 +155,27 @@ def main():
             print(f"{vid}: skipped, run steps 1-2 first")
             continue
         K = np.array(json.load(open(os.path.join(wd, "intrinsics.json")))["K"])
-        obj_masks = common.load_masks(os.path.join(wd, "masks.npz"))["object"]
-        t, how = pick_anchor(obj_masks, all_prompts.get(vid, {}))
-
-        image = common.read_rgb(common.frame_paths(cfg, vid)[t])
-        mask = obj_masks[t]
-        depth = np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")[t]
-        pointmap = mesh_utils.depth_to_points(depth, K) * mesh_utils.CV_TO_P3D   # SAM 3D wants p3d axes
-        output = model(image, mask, seed=ocfg["sam3d_seed"],
-                       pointmap=torch.tensor(pointmap, dtype=torch.float32))
-
-        glb = output["glb"]
-        if isinstance(glb, trimesh.Scene):
-            glb = glb.dump(concatenate=True)
-        faces = np.asarray(glb.faces)
-        cands = mesh_candidates(output, glb)
-        frame_used, scores = pick_candidate(cands, faces, K, mask)
-        raw = trimesh.Trimesh(cands[frame_used], faces, process=False)
+        masks = common.load_masks(os.path.join(wd, "masks.npz"))
+        obj_masks = masks["object"]
+        trials = anchor_candidates(obj_masks, masks["hand"], all_prompts.get(vid, {}),
+                                   int(ocfg.get("anchor_trials", 1)))
+        depth_all = np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")
+        frames = common.frame_paths(cfg, vid)
+        best, tried = None, []
+        for t, how in trials:
+            res = reconstruct(model, common.read_rgb(frames[t]), obj_masks[t],
+                              np.asarray(depth_all[t]), K, ocfg)
+            tried.append({"frame": t, "how": how, "iou": res[4],
+                          "extents_cm": [round(x * 100, 1) for x in res[0].extents]})
+            if len(trials) > 1:
+                print(f"   {vid} trial frame {t} ({how}): IoU {res[4]:.2f}, size "
+                      + " x ".join(f"{x * 100:.1f}" for x in res[0].extents) + " cm")
+            if best is None or res[4] > best[1][4]:
+                best = ((t, how), res)
+        (t, how), (mesh, raw, frame_used, scores, score) = best
+        mask, depth = obj_masks[t], np.asarray(depth_all[t])
         raw.export(os.path.join(wd, "object_raw.ply"))
-
-        mesh = mesh_utils.clean_mesh(raw, ocfg["max_faces"], ocfg["remesh_resolution"])
         c = mesh.centroid.copy()                       # area-weighted surface centroid
-        sil = mesh_utils.silhouette(mesh.vertices, mesh.faces, K, mask.shape)
-        score = mesh_utils.iou(sil, mask)
         mesh.vertices -= c                              # object frame: camera axes, centroid at 0
         mesh.export(os.path.join(wd, "object_mesh.ply"))
 
@@ -130,7 +184,8 @@ def main():
         size = mesh.extents
         info = {"frame": t, "frame_choice": how, "R": np.eye(3).tolist(), "t": c.tolist(),
                 "iou": float(score), "extents_m": size.tolist(), "faces": int(len(mesh.faces)),
-                "watertight": bool(mesh.is_watertight), "glb_axes": frame_used, "candidate_iou": scores, "moge_depth_in_mask": moge_z}
+                "watertight": bool(mesh.is_watertight), "glb_axes": frame_used, "candidate_iou": scores, "moge_depth_in_mask": moge_z,
+                "trials": tried}
         with open(os.path.join(wd, "object_anchor.json"), "w") as f:
             json.dump(info, f, indent=1)
         print(f"{vid}: anchor frame {t} ({how}) | size {size[0]*100:.1f} x {size[1]*100:.1f} x "

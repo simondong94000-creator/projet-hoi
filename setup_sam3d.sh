@@ -49,7 +49,16 @@ fi
 [ -x "$ENV/bin/python" ] || { say "conda environment (official file)"; mamba env create -f "$SDIR/environments/default.yml"; }
 conda activate "$ENV"          # by path: works even if conda does not list the env by name
 cd "$SDIR"
-pip install -q -e . --no-deps          # the sam3d_objects package itself (not kept in the saved file)
+# the unpacked env can lose its CA bundle: pip then fails with CERTIFICATE_VERIFY_FAILED.
+# Use the system bundle of the pod.
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt PIP_CERT=/etc/ssl/certs/ca-certificates.crt \
+         REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+fi
+# the sam3d_objects package itself (not kept in the saved file): its build backend (hatchling)
+# is not in the env, so instead of "pip install -e ." put the source folder on the import path
+SITE=$("$ENV/bin/python" -c "import site; print(site.getsitepackages()[0])")
+echo "$SDIR" > "$SITE/sam3d_objects_src.pth"
 
 has torch && "$ENV/bin/python" -c "import torch; assert torch.__version__.startswith('2.5.1')" || {
   say "torch 2.5.1 (before the rest: auto_gptq needs it to build)"

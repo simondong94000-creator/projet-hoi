@@ -20,6 +20,11 @@ cd "$(dirname "$0")"
 # Runpod sets HF_HOME=/workspace/.cache/huggingface; downloads there end up truncated (0-byte
 # sam3.pt). Keep the Hugging Face cache on the local disk.
 export HF_HOME=/root/.cache/huggingface
+# the unpacked SAM 3D env lost its CA bundle (CERTIFICATE_VERIFY_FAILED when downloading weights):
+# point every step to the pod's system bundle
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+fi
 FROM=1; ONLY=""; FORCE=0; VIDEOS=()
 while [ $# -gt 0 ]; do
   case $1 in
