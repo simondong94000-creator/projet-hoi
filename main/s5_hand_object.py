@@ -42,6 +42,8 @@ DEFAULTS = {
     "w_pen": 10.0, "w_contact": 1.0, "w_lat": 0.3, "w_depth": 0.005, "w_along": 0.05, "w_smooth": 5.0,
     "iters": 400, "lr": 0.005,
     "move_object": False,     # True: the object also slides along its ray per frame (costs Object score)
+    "hand_depth": "constant", # "per_frame": hand depth follows MoGe in every frame (smoothed)
+    "hand_depth_window": 15,  # frames of the running median + mean on the per-frame depth ratio
 }
 
 
@@ -72,7 +74,27 @@ class ObjectSDF:
 
 
 # ---------------------------------------------------------------- inputs
-def mano_vertices(pose, betas, transl, mano_dir):
+def per_frame_hand_transl(h, pose, mano_dir, window):
+    """Hand depth from MoGe in every frame instead of one constant ratio for the video.
+
+    hand.npz keeps HaPTIC's own translation and, per frame, the ratio MoGe depth / HaPTIC depth
+    on the hand pixels. The ratio is smoothed in time (running median, then running mean), and the
+    wrist is moved along its camera ray by it: the 2D position of the hand does not change."""
+    from track_filter import running_nanmedian
+    r = np.asarray(h["depth_ratio"], dtype=np.float64)
+    if not np.isfinite(r).any():
+        return np.asarray(h["transl"], dtype=np.float64)
+    r = running_nanmedian(r, window)
+    idx = np.arange(len(r)); ok = np.isfinite(r)
+    r = np.interp(idx, idx[ok], r[ok])
+    k = np.ones(window) / window
+    r = np.convolve(np.pad(r, window // 2, mode="edge"), k, mode="valid")[:len(r)]
+    t_raw = interp_nan(h["transl_haptic"])
+    j0 = mano_vertices(pose, h["betas"], np.zeros_like(t_raw), mano_dir, joints=True)[:, 0]
+    return r[:, None] * (j0 + t_raw) - j0
+
+
+def mano_vertices(pose, betas, transl, mano_dir, joints=False):
     import smplx
     mano = smplx.MANO(mano_dir, is_rhand=True, use_pca=False, flat_hand_mean=True)
     pose = torch.as_tensor(pose, dtype=torch.float32)
@@ -80,7 +102,7 @@ def mano_vertices(pose, betas, transl, mano_dir):
         out = mano(global_orient=pose[:, :3], hand_pose=pose[:, 3:],
                    betas=torch.as_tensor(betas, dtype=torch.float32)[None].expand(len(pose), -1),
                    transl=torch.as_tensor(transl, dtype=torch.float32))
-    return out.vertices.numpy()
+    return out.joints.numpy() if joints else out.vertices.numpy()
 
 
 def contact_frames(hand_masks, obj_masks, dilate_px, min_px):
@@ -160,6 +182,8 @@ def main():
         masks = common.load_masks(os.path.join(wd, "masks.npz"))
 
         pose, h_transl = interp_nan(h["pose"]), interp_nan(h["transl"])
+        if p["hand_depth"] == "per_frame" and "transl_haptic" in h.files:
+            h_transl = per_frame_hand_transl(h, pose, mano_dir, int(p["hand_depth_window"]))
         R, T, st = clean_object_track(o["R"], o["T"], o["iou"], cfg.get("filter"))
         U, _, Vt = np.linalg.svd(R)                              # back onto SO(3) after interpolation
         D = np.ones((len(R), 3)); D[:, 2] = np.sign(np.linalg.det(U @ Vt))

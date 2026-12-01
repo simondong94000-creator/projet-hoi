@@ -50,6 +50,7 @@ track:
   relocalize_random: 6     # random restarts, on top of the three 180 deg flips
 
 hoi:
+  hand_depth: per_frame      # MoGe depth every frame (smoothed) instead of one ratio
   contact_dilate_px: 7
   contact_min_px: 40
   contact_k: 20

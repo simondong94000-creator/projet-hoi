@@ -64,7 +64,7 @@ def anchor_candidates(obj_masks, hand_masks, prompts, n, near_px=25, min_gap=15)
     import cv2
     first, how = pick_anchor(obj_masks, hand_masks, prompts, near_px)
     out = [(first, how)]
-    if n <= 1:
+    if n <= 1 or how == "manual":          # a frame chosen by hand (README §4) is used as is
         return out
     k = np.ones((2 * near_px + 1, 2 * near_px + 1), np.uint8)
     area = obj_masks.reshape(len(obj_masks), -1).sum(1).astype(float)
