@@ -44,6 +44,8 @@ DEFAULTS = {
     "move_object": False,     # True: the object also slides along its ray per frame (costs Object score)
     "hand_depth": "constant", # "per_frame": hand depth follows MoGe in every frame (smoothed)
     "hand_depth_window": 15,  # frames of the running median + mean on the per-frame depth ratio
+    "move_hand": False,       # True: the hand also slides along its ray per frame (a few mm-cm)
+    "w_hand_along": 0.5, "w_hand_smooth": 5.0,
 }
 
 
@@ -136,29 +138,39 @@ def interaction_stats(sdf, Vh, R, T, contact, k):
 
 
 def optimise(sdf, Vh, R, T, contact, p, device):
+    """Returns the hand displacement per frame (F, 3) and the object translation (F, 3)."""
     F = len(T)
-    c = torch.zeros(3, device=device, requires_grad=True)       # hand offset (m)
+    c = torch.zeros(3, device=device, requires_grad=True)       # hand offset (m), whole video
     a = torch.zeros(F, device=device, requires_grad=bool(p["move_object"]))   # object slide (m)
+    b = torch.zeros(F, device=device, requires_grad=bool(p["move_hand"]))     # hand slide (m)
     ray = T / torch.linalg.norm(T, dim=1, keepdim=True)
+    hc = Vh.mean(1)
+    hray = hc / torch.linalg.norm(hc, dim=1, keepdim=True)     # ray through the hand centre
     cmask = torch.as_tensor(contact, device=device)
-    opt = torch.optim.Adam([c, a] if p["move_object"] else [c], lr=p["lr"])
+    params = [c] + ([a] if p["move_object"] else []) + ([b] if p["move_hand"] else [])
+    opt = torch.optim.Adam(params, lr=p["lr"])
     for _ in range(p["iters"]):
         opt.zero_grad()
         T2 = T + a[:, None] * ray
-        p_obj = torch.einsum("fji,fvj->fvi", R, Vh + c - T2[:, None])
+        dh = c + b[:, None] * hray                              # (F, 3)
+        p_obj = torch.einsum("fji,fvj->fvi", R, Vh + dh[:, None] - T2[:, None])
         s = sdf(p_obj) * 100                                    # cm, < 0 inside
         closest = s.topk(p["contact_k"], dim=1, largest=False).values   # deepest / closest vertices
         e_pen = (-closest - p["pen_margin_cm"]).clamp(min=0).pow(2).mean(1).mean()
         e_con = gm(closest, p["contact_sigma_cm"]).mean(1)
         e_con = (e_con * cmask).sum() / cmask.sum().clamp(min=1)
         acc = (T2[2:] - 2 * T2[1:-1] + T2[:-2]) * 100
+        acc_h = (b[2:] - 2 * b[1:-1] + b[:-2]) * 100
         loss = (p["w_pen"] * e_pen + p["w_contact"] * e_con
                 + p["w_lat"] * (c[:2] * 100).pow(2).sum() + p["w_depth"] * (c[2] * 100).pow(2)
                 + p["w_along"] * (a * 100).pow(2).mean()
-                + p["w_smooth"] * acc.pow(2).sum(1).mean())
+                + p["w_smooth"] * acc.pow(2).sum(1).mean()
+                + p["w_hand_along"] * (b * 100).pow(2).mean()
+                + p["w_hand_smooth"] * acc_h.pow(2).mean())
         loss.backward()
         opt.step()
-    return c.detach(), (T + a[:, None].detach() * ray)
+    with torch.no_grad():
+        return c + b[:, None] * hray, T + a[:, None] * ray
 
 
 def main():
@@ -200,15 +212,17 @@ def main():
         Tt = torch.tensor(T, dtype=torch.float32, device=device)
 
         before = interaction_stats(sdf, Vh, Rt, Tt, contact, p["contact_k"])
-        c, T2 = optimise(sdf, Vh, Rt, Tt, contact, p, device)
-        after = interaction_stats(sdf, Vh + c, Rt, T2, contact, p["contact_k"])
+        dh, T2 = optimise(sdf, Vh, Rt, Tt, contact, p, device)
+        after = interaction_stats(sdf, Vh + dh[:, None], Rt, T2, contact, p["contact_k"])
 
-        c_np, T2_np = c.cpu().numpy().astype(np.float64), T2.cpu().numpy().astype(np.float64)
+        dh_np, T2_np = dh.cpu().numpy().astype(np.float64), T2.cpu().numpy().astype(np.float64)
         np.savez(os.path.join(wd, "hand_object.npz"), pose=pose, betas=h["betas"],
-                 transl=h_transl + c_np, R=R, T=T2_np)
+                 transl=h_transl + dh_np, R=R, T=T2_np)
         slide = np.linalg.norm(T2_np - T, axis=1) * 100
-        print(f"{vid}: hand offset {np.round(c_np * 100, 1)} cm | object slide along ray "
-              f"median {np.median(slide):.1f} cm, max {slide.max():.1f} cm\n"
+        hmove = np.linalg.norm(dh_np - np.median(dh_np, axis=0), axis=1) * 100
+        print(f"{vid}: hand offset {np.round(np.median(dh_np, axis=0) * 100, 1)} cm "
+              f"(per-frame change median {np.median(hmove):.1f}, max {hmove.max():.1f} cm) | "
+              f"object slide median {np.median(slide):.1f} cm, max {slide.max():.1f} cm\n"
               f"   before: {before}\n   after:  {after}")
 
 

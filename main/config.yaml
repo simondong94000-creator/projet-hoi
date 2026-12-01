@@ -51,6 +51,7 @@ track:
 
 hoi:
   hand_depth: per_frame      # MoGe depth every frame (smoothed) instead of one ratio
+  move_hand: true
   contact_dilate_px: 7
   contact_min_px: 40
   contact_k: 20

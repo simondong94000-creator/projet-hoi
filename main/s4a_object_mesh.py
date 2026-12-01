@@ -26,6 +26,7 @@ import json
 import os
 import sys
 
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")   # deterministic cuBLAS (set before torch)
 import numpy as np
 import torch
 import trimesh
@@ -80,9 +81,18 @@ def anchor_candidates(obj_masks, hand_masks, prompts, n, near_px=25, min_gap=15)
     return out
 
 
+def make_deterministic():
+    """Ask torch for deterministic GPU kernels (SAM 3D otherwise gives a different mesh at each
+    run, even with the same seed). warn_only: ops without a deterministic version still run."""
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+
 def reconstruct(model, image, mask, depth, K, ocfg):
     """SAM 3D on one frame -> (clean mesh in the camera frame, raw mesh, axes, candidate IoUs, IoU)."""
     pointmap = mesh_utils.depth_to_points(depth, K) * mesh_utils.CV_TO_P3D   # SAM 3D wants p3d axes
+    common.seed_everything(ocfg["sam3d_seed"])   # same random state for every call, whatever ran before
     output = model(image, mask, seed=ocfg["sam3d_seed"],
                    pointmap=torch.tensor(pointmap, dtype=torch.float32))
     glb = output["glb"]
@@ -141,6 +151,7 @@ def main():
     cfg = common.load_config()
     ocfg = cfg["object"]
     common.seed_everything(cfg["seed"])
+    make_deterministic()
     all_prompts = common.load_prompts(cfg)
 
     sdir = os.path.join(common.ROOT, ocfg["sam3d_dir"])
