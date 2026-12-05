@@ -15,11 +15,17 @@
 #   step 5     /root/venv          (object pose tracking, plain torch)
 #   step 6     /root/venv_haptic   (hand-object optimisation: contact + penetration, needs smplx)
 #   step 7     /root/venv_haptic   (export to results/, needs smplx)
+# Paths: Runpod by default. On another machine (AWS, GCP, ...), before running:
+#   export HOI_HOME=$HOME                 # where the venvs, miniforge and caches go (Runpod: /root)
+#   export HOI_STORE=/data/hoi_data       # persistent folder: data, work, weights (Runpod: /workspace/hoi_data)
+HOI_HOME="${HOI_HOME:-/root}"
+HOI_STORE="${HOI_STORE:-/workspace/hoi_data}"
+SUDO=""; [ "$(id -u)" != 0 ] && SUDO=sudo
 set -e
 cd "$(dirname "$0")"
 # Runpod sets HF_HOME=/workspace/.cache/huggingface; downloads there end up truncated (0-byte
 # sam3.pt). Keep the Hugging Face cache on the local disk.
-export HF_HOME=/root/.cache/huggingface
+export HF_HOME=$HOI_HOME/.cache/huggingface
 # the unpacked SAM 3D env lost its CA bundle (CERTIFICATE_VERIFY_FAILED when downloading weights):
 # point every step to the pod's system bundle
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
@@ -68,13 +74,13 @@ run_step() {   # run_step <number> <name> <output file> <python> <script>
       "$py" "$script" --videos $vids
 }
 
-run_step 1 masks      masks.npz         /root/venv/bin/python        main/s1_masks.py
-run_step 2 geometry   depth.npy         /root/venv/bin/python        main/s2_geometry.py
-run_step 3 hand       hand.npz          /root/venv_haptic/bin/python main/s3_hand.py
-run_step 4 object     object_mesh.ply   /root/miniforge3/envs/sam3d-objects/bin/python main/s4a_object_mesh.py
-run_step 5 objpose    object_pose.npz   /root/venv/bin/python        main/s4b_object_pose.py
-run_step 6 handobj    hand_object.npz   /root/venv_haptic/bin/python main/s5_hand_object.py
-run_step 7 export     RESULT            /root/venv_haptic/bin/python main/s6_export.py
+run_step 1 masks      masks.npz         $HOI_HOME/venv/bin/python        main/s1_masks.py
+run_step 2 geometry   depth.npy         $HOI_HOME/venv/bin/python        main/s2_geometry.py
+run_step 3 hand       hand.npz          $HOI_HOME/venv_haptic/bin/python main/s3_hand.py
+run_step 4 object     object_mesh.ply   $HOI_HOME/miniforge3/envs/sam3d-objects/bin/python main/s4a_object_mesh.py
+run_step 5 objpose    object_pose.npz   $HOI_HOME/venv/bin/python        main/s4b_object_pose.py
+run_step 6 handobj    hand_object.npz   $HOI_HOME/venv_haptic/bin/python main/s5_hand_object.py
+run_step 7 export     RESULT            $HOI_HOME/venv_haptic/bin/python main/s6_export.py
 
 say "summary"
 for v in "${VIDEOS[@]}"; do

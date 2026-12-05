@@ -10,20 +10,26 @@
 # Re-running after a crash skips the steps that are already done.
 # Before the first run: request access on https://huggingface.co/facebook/sam-3d-objects and log in
 #   python3 -c "from huggingface_hub import login; login()"   (or put the token in HF_TOKEN)
+# Paths: Runpod by default. On another machine (AWS, GCP, ...), before running:
+#   export HOI_HOME=$HOME                 # where the venvs, miniforge and caches go (Runpod: /root)
+#   export HOI_STORE=/data/hoi_data       # persistent folder: data, work, weights (Runpod: /workspace/hoi_data)
+HOI_HOME="${HOI_HOME:-/root}"
+HOI_STORE="${HOI_STORE:-/workspace/hoi_data}"
+SUDO=""; [ "$(id -u)" != 0 ] && SUDO=sudo
 set -e
 cd "$(dirname "$0")"
 REPO=$(pwd)
-STORE=/workspace/hoi_data
+STORE="$HOI_STORE"
 PACK=$STORE/envs/sam3d-objects.tar
-ENV=/root/miniforge3/envs/sam3d-objects
+ENV=$HOI_HOME/miniforge3/envs/sam3d-objects
 SDIR=$REPO/submodules/sam-3d-objects
-export UV_CACHE_DIR=/root/.cache/uv
+export UV_CACHE_DIR=$HOI_HOME/.cache/uv
 # compiling pytorch3d/CUDA code runs one compiler per core, each using 1-3 GB of RAM: on a pod
 # that exhausts the memory (OOM). Limit the parallel jobs (override: MAX_JOBS=2 bash setup_sam3d.sh)
 export MAX_JOBS=${MAX_JOBS:-4}
 # SAM 3D needs exactly torch 2.5.1 and numpy<2 (kaolin): forbid later installs from replacing them
-printf "torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\nnumpy<2\nsetuptools<81\nhuggingface_hub<1.0\n" > /root/sam3d_constraints.txt
-export PIP_CONSTRAINT=/root/sam3d_constraints.txt
+printf "torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\nnumpy<2\nsetuptools<81\nhuggingface_hub<1.0\n" > $HOI_HOME/sam3d_constraints.txt
+export PIP_CONSTRAINT=$HOI_HOME/sam3d_constraints.txt
 export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu121"   # no pypi.ngc.nvidia.com (unreachable)
 say() { echo -e "\n=== $(date +%H:%M) $1"; }
 has() { "$ENV/bin/python" -c "import $1" 2> /dev/null; }
@@ -32,11 +38,11 @@ say "code"
 [ -e "$SDIR/.git" ] || git clone https://github.com/facebookresearch/sam-3d-objects "$SDIR"
 
 say "miniforge"
-if [ ! -x /root/miniforge3/bin/conda ]; then
+if [ ! -x $HOI_HOME/miniforge3/bin/conda ]; then
   wget -q https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O /tmp/mf.sh
-  bash /tmp/mf.sh -b -p /root/miniforge3
+  bash /tmp/mf.sh -b -p $HOI_HOME/miniforge3
 fi
-source /root/miniforge3/bin/activate
+source $HOI_HOME/miniforge3/bin/activate
 export PATH="$HOME/.local/bin:$PATH"
 command -v uv > /dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
 
@@ -70,8 +76,8 @@ has auto_gptq || { say "auto_gptq"; BUILD_CUDA_EXT=0 pip install --no-build-isol
 # (e.g. ~30 huggingface_hub 1.x releases) for many minutes; uv resolves them in seconds
 # nvidia-pyindex only rewrites pip's config to add pypi.ngc.nvidia.com (unreachable here) and
 # fails to build under uv: drop it with an override whose marker never matches
-echo 'nvidia-pyindex ; sys_platform == "never"' > /root/sam3d_overrides.txt
-UVP="uv pip install --python $ENV/bin/python --constraint /root/sam3d_constraints.txt --override /root/sam3d_overrides.txt --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu121"
+echo 'nvidia-pyindex ; sys_platform == "never"' > $HOI_HOME/sam3d_overrides.txt
+UVP="uv pip install --python $ENV/bin/python --constraint $HOI_HOME/sam3d_constraints.txt --override $HOI_HOME/sam3d_overrides.txt --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cu121"
 [ -f "$ENV/.done_dev" ] || { say "requirements [dev] (uv)"; $UVP -e '.[dev]' && touch "$ENV/.done_dev"; }
 pip config unset global.extra-index-url 2> /dev/null || true        # nvidia-pyindex re-adds ngc
 has pytorch3d || { say "pytorch3d (compiles, 10-30 min, MAX_JOBS=$MAX_JOBS)"; pip install -e '.[p3d]'; }
@@ -101,7 +107,7 @@ python -c "import torch, pytorch3d, kaolin, numpy; print('torch', torch.__versio
 say "freeing the download caches (the container disk is small)"
 pip cache purge > /dev/null 2>&1 || true
 conda clean -a -y > /dev/null 2>&1 || true
-rm -rf /root/.cache/uv
+rm -rf $HOI_HOME/.cache/uv
 
 say "weights (once, into $STORE)"
 if [ ! -f "$STORE/sam3d-download/checkpoints/pipeline.yaml" ]; then
@@ -114,10 +120,10 @@ if [ ! -f "$PACK" ]; then
   mkdir -p "$STORE/envs"
   # conda-pack writes to /tmp then moves the file with its timestamps, which /workspace refuses:
   # pack locally, then a plain cp (no metadata) to /workspace
-  "$ENV/bin/conda-pack" -p "$ENV" --format tar --ignore-editable-packages --ignore-missing-files -o /root/sam3d-objects.tar
-  cp /root/sam3d-objects.tar "$PACK.part" && mv "$PACK.part" "$PACK" && rm -f /root/sam3d-objects.tar
+  "$ENV/bin/conda-pack" -p "$ENV" --format tar --ignore-editable-packages --ignore-missing-files -o $HOI_HOME/sam3d-objects.tar
+  cp $HOI_HOME/sam3d-objects.tar "$PACK.part" && mv "$PACK.part" "$PACK" && rm -f $HOI_HOME/sam3d-objects.tar
 fi
 
 say "check"
 ls checkpoints/hf/pipeline.yaml
-echo -e "\nDONE. Use it with:\n  source /root/miniforge3/bin/activate && conda activate sam3d-objects\n  python main/s4a_object_mesh.py --videos easy_01"
+echo -e "\nDONE. Use it with:\n  source $HOI_HOME/miniforge3/bin/activate && conda activate sam3d-objects\n  python main/s4a_object_mesh.py --videos easy_01"
