@@ -32,3 +32,12 @@ ensure_uv() {
   export PATH="$HOME/.local/bin:$PATH"
   command -v uv > /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 }
+
+# External code at the exact commit our results were made with. In the git repository the
+# submodules pin the same commits; main.zip alone does not carry them, so clone if missing,
+# then always check out the pinned commit (a no-op when it is already there).
+clone_at() {   # clone_at <url> <folder> <commit>
+  [ -e "$2/.git" ] || git clone -q "$1" "$2"
+  git -C "$2" checkout -q "$3"
+  git -C "$2" submodule update -q --init --recursive
+}

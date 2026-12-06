@@ -28,7 +28,7 @@ export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu121"   # no pypi.
 has() { "$ENV/bin/python" -c "import $1" 2> /dev/null; }
 
 say "code"
-[ -e "$SDIR/.git" ] || git clone https://github.com/facebookresearch/sam-3d-objects "$SDIR"
+clone_at https://github.com/facebookresearch/sam-3d-objects "$SDIR" f91db411c50efee93d8db7aeb323885650f6f722
 
 say "miniforge"
 if [ ! -x $HOI_HOME/miniforge3/bin/conda ]; then

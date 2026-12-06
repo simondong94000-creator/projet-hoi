@@ -22,23 +22,25 @@ $SUDO apt-get install -y -qq wget git unzip libegl1 libgl1 libgles2 libglib2.0-0
 say "uv"
 ensure_uv
 
-say "external code (submodules)"
+say "external code (pinned commits)"
 git submodule update --init --recursive || true
-clone_if_missing() { [ -d "$2/.git" ] || [ -f "$2/.git" ] || git clone "$1" "$2"; }
-clone_if_missing https://github.com/facebookresearch/sam3 submodules/sam3
-clone_if_missing https://github.com/microsoft/MoGe submodules/MoGe
-clone_if_missing https://github.com/judyye/haptic submodules/haptic
+clone_at https://github.com/facebookresearch/sam3 submodules/sam3 31cb7e624e4fe95301b1be1d4e809111593d2e45
+clone_at https://github.com/microsoft/MoGe submodules/MoGe 74fbce054ebed49800de42d0ad0e83495065719a
+clone_at https://github.com/judyye/haptic submodules/haptic f9362c1bdf2c1ea2bfa695be2d4e6f362371e7df
 
 say "links to the persistent storage ($HOI_STORE)"
 mkdir -p "$HOI_STORE/data" "$HOI_STORE/work"
 for d in data work; do
   if [ -L "$d" ]; then :; elif [ -e "$d" ]; then echo "!! $d exists as a real folder, left untouched"; else ln -s "$HOI_STORE/$d" "$d"; fi
 done
+# HaPTIC weights and data; on a new machine the folders start empty and HaPTIC's own download
+# script (main/README.md) fills them through the links
 for d in output _DATA; do
-  [ -e "submodules/haptic/$d" ] || ln -s "$HOI_STORE/haptic_output/$d" "submodules/haptic/$d"
+  mkdir -p "$HOI_STORE/haptic_output/$d"
+  [ -e "submodules/haptic/$d" ] || [ -L "submodules/haptic/$d" ] || ln -s "$HOI_STORE/haptic_output/$d" "submodules/haptic/$d"
 done
 mkdir -p mano_models
-[ -e mano_models/MANO_RIGHT.pkl ] || ln -s "$HOI_STORE/mano/MANO_RIGHT.pkl" mano_models/MANO_RIGHT.pkl
+[ -e mano_models/MANO_RIGHT.pkl ] || [ -L mano_models/MANO_RIGHT.pkl ] || ln -s "$HOI_STORE/mano/MANO_RIGHT.pkl" mano_models/MANO_RIGHT.pkl
 
 say "environment 1: SAM3 + MoGe ($VENV_MAIN)"
 [ -x $VENV_MAIN/bin/python ] || uv venv --python 3.12 $VENV_MAIN

@@ -24,6 +24,9 @@ caches) and `HOI_STORE` (persistent data) first.
 | `$HOI_HOME/venv_haptic` (Python 3.10, torch 2.1) | `bash main/setup_pod.sh` | steps 3, 6, 7 (HaPTIC, smplx) |
 | `$HOI_HOME/miniforge3/envs/sam3d-objects` (conda, torch 2.5.1) | `bash main/setup_sam3d.sh` | step 4 (SAM 3D Objects) |
 
+The setup scripts check out the external code (SAM3, MoGe, HaPTIC, SAM 3D Objects) at the exact
+commits our results were made with, the same ones as the git submodules of the repository.
+
 Files to add by hand (`main/setup_pod.sh` lists what is missing at the end):
 
 * `mano_models/MANO_RIGHT.pkl` (README §2), and a copy at `submodules/haptic/_DATA/data/mano/MANO_RIGHT.pkl`
