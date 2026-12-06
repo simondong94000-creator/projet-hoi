@@ -24,8 +24,6 @@ If the object is (almost) not visible, the previous pose is kept.
 
 Output: work/<video_id>/object_pose.npz  R (F,3,3), T (F,3), iou (F,), visible (F,)
 """
-import argparse
-import json
 import os
 
 import cv2
@@ -50,6 +48,11 @@ def rodrigues(w):
     return I + torch.sin(theta) * A + (1 - torch.cos(theta)) * (A @ A)
 
 
+def rotation(axis_angle, like):
+    """Rotation matrix of a numpy axis-angle vector, with the dtype and device of tensor `like`."""
+    return rodrigues(torch.tensor(axis_angle, dtype=like.dtype, device=like.device))
+
+
 def project(X, K):
     z = X[:, 2].clamp(min=1e-4)
     return torch.stack([K[0, 0] * X[:, 0] / z + K[0, 2], K[1, 1] * X[:, 1] / z + K[1, 2]], 1)
@@ -64,6 +67,8 @@ def sample_image(img, uv, H, W):
 
 
 def geman_mcclure(r, sigma):
+    """Geman-McClure robust loss (lecture 11). Deliberately not shared with step 5: writing r * r
+    (not r ** 2) fixes the rounding of the gradients, hence the resulting poses."""
     return r * r / (r * r + sigma * sigma)
 
 
@@ -73,9 +78,8 @@ class FrameData:
         H, W = obj_mask.shape
         self.H, self.W = H, W
         self.visible_px = int(obj_mask.sum())
-        k = 2 * tcfg["allowed_dilate_px"] + 1
-        allowed = cv2.dilate((obj_mask | hand_mask).astype(np.uint8), np.ones((k, k), np.uint8))
-        dt_out = cv2.distanceTransform((1 - allowed).astype(np.uint8), cv2.DIST_L2, 3)
+        allowed = common.dilate(obj_mask | hand_mask, tcfg["allowed_dilate_px"])
+        dt_out = cv2.distanceTransform((~allowed).astype(np.uint8), cv2.DIST_L2, 3)
         self.dt_out = torch.tensor(dt_out, dtype=torch.float32, device=device)
         self.obj = torch.tensor(obj_mask, dtype=torch.float32, device=device)
         self.depth = torch.tensor(np.asarray(depth, np.float32), device=device)
@@ -105,30 +109,21 @@ def energy(R, T, P, N, K, fd, tcfg):
     return e_out, e_cover, e_depth
 
 
+def weighted_data_term(e_out, e_cover, e_depth, tcfg):
+    return tcfg["w_out"] * e_out / 10 + tcfg["w_cover"] * e_cover / 10 + tcfg["w_depth"] * e_depth
+
+
 def data_energy(R, T, P, N, K, fd, tcfg):
     with torch.no_grad():
-        e_out, e_cover, e_depth = energy(R, T, P, N, K, fd, tcfg)
-        return float(tcfg["w_out"] * e_out / 10 + tcfg["w_cover"] * e_cover / 10
-                     + tcfg["w_depth"] * torch.as_tensor(e_depth))
+        return float(weighted_data_term(*energy(R, T, P, N, K, fd, tcfg), tcfg))
 
 
 def frame_iou(R, T, mesh, K, obj_mask, hand_mask):
-    V = mesh.vertices @ R.cpu().numpy().T + T.cpu().numpy()
+    """Silhouette-vs-mask IoU for a numpy pose; pixels hidden by the hand are not counted against
+    the mesh."""
+    V = mesh.vertices @ R.T + T
     sil = mesh_utils.silhouette(V, mesh.faces, K, obj_mask.shape)
     return mesh_utils.iou(sil & ~hand_mask, obj_mask)
-
-
-def hypotheses(R, n_random, rng):
-    """Rotations to restart from when tracking is lost: 180 deg flips about the object axes
-    (flat or symmetric objects often flip) and random 45 deg perturbations."""
-    out = []
-    for ax in np.eye(3):
-        out.append(rodrigues(torch.tensor(ax * np.pi, dtype=R.dtype, device=R.device)) @ R)
-    for _ in range(n_random):
-        a = rng.normal(size=3)
-        a = a / np.linalg.norm(a) * np.radians(45)
-        out.append(rodrigues(torch.tensor(a, dtype=R.dtype, device=R.device)) @ R)
-    return out
 
 
 def fit_frame(R_init, T_init, P, N, K, fd, tcfg):
@@ -139,15 +134,45 @@ def fit_frame(R_init, T_init, P, N, K, fd, tcfg):
     for _ in range(tcfg["iters"]):
         opt.zero_grad()
         R = rodrigues(w) @ R_init
-        e_out, e_cover, e_depth = energy(R, T, P, N, K, fd, tcfg)
-        loss = (tcfg["w_out"] * e_out / 10 + tcfg["w_cover"] * e_cover / 10
-                + tcfg["w_depth"] * e_depth
+        loss = (weighted_data_term(*energy(R, T, P, N, K, fd, tcfg), tcfg)
                 + tcfg["w_smooth_rot"] * (w * w).sum()
                 + tcfg["w_smooth_trans"] * ((T - T_init) ** 2).sum())
         loss.backward()
         opt.step()
     with torch.no_grad():
         return rodrigues(w) @ R_init, T.detach()
+
+
+def best_fit(starts, T_init, P, N, K, fd, tcfg, best=None, margin=1.0):
+    """Fit the pose from every starting rotation; returns (energy, R, T) of the best fit.
+    A trial replaces `best` only if its energy is below margin x the best one."""
+    for R_start in starts:
+        Rc, Tc = fit_frame(R_start, T_init, P, N, K, fd, tcfg)
+        e = data_energy(Rc, Tc, P, N, K, fd, tcfg)
+        if best is None or e < margin * best[0]:
+            best = (e, Rc, Tc)
+    return best
+
+
+def anchor_starts(R0, T0):
+    """Starting rotations at the anchor frame: 12 turns about the viewing axis x {as is, flipped
+    180 deg about the object x axis, about its y axis}."""
+    view = (T0 / T0.norm()).cpu().numpy()
+    for k in range(12):
+        Rz = rotation(view * k * np.pi / 6, R0)
+        yield Rz @ R0
+        for ax in (0, 1):
+            yield Rz @ rotation(np.eye(3)[ax] * np.pi, R0) @ R0
+
+
+def hypotheses(R, n_random, rng):
+    """Rotations to restart from when tracking is lost: 180 deg flips about the object axes
+    (flat or symmetric objects often flip) and random 45 deg perturbations."""
+    out = [rotation(ax * np.pi, R) @ R for ax in np.eye(3)]
+    for _ in range(n_random):
+        a = rng.normal(size=3)
+        out.append(rotation(a / np.linalg.norm(a) * np.radians(45), R) @ R)
+    return out
 
 
 # ---------------------------------------------------------------- one video
@@ -158,6 +183,8 @@ def track_video(mesh, anchor, K, masks, depth, tcfg, device, seed):
     P = torch.tensor(pts, dtype=torch.float32, device=device)
     N = torch.tensor(mesh.face_normals[fid], dtype=torch.float32, device=device)
     Kt = torch.tensor(K, dtype=torch.float32, device=device)
+    frame = lambda t: FrameData(masks["object"][t], masks["hand"][t], depth[t], tcfg, device, rng)
+    to_np = lambda x: x.cpu().numpy()
 
     Rs = np.zeros((F, 3, 3), np.float32)
     Ts = np.zeros((F, 3), np.float32)
@@ -167,75 +194,47 @@ def track_video(mesh, anchor, K, masks, depth, tcfg, device, seed):
     R0 = torch.tensor(anchor["R"], dtype=torch.float32, device=device)
     T0 = torch.tensor(anchor["t"], dtype=torch.float32, device=device)
     # SAM 3D's pose at the anchor frame can be wrong by an in-plane turn or a flip (seen on the
-    # paddle of easy_02: handle pointing the wrong way). Refine it first, from 24 starting
-    # rotations (12 turns about the viewing axis x {as is, flipped}), keeping the best fit.
-    fd = FrameData(masks["object"][a], masks["hand"][a], depth[a], tcfg, device, rng)
-    view = (T0 / T0.norm()).cpu().numpy()
-    best = None
-    for k in range(12):
-        Rz = rodrigues(torch.tensor(view * k * np.pi / 6, dtype=torch.float32, device=device))
-        for flip in (None, 0, 1):
-            Rh = Rz @ R0 if flip is None else Rz @ rodrigues(
-                torch.tensor(np.eye(3)[flip] * np.pi, dtype=torch.float32, device=device)) @ R0
-            Rc, Tc = fit_frame(Rh, T0, P, N, Kt, fd, tcfg)
-            e = data_energy(Rc, Tc, P, N, Kt, fd, tcfg)
-            if best is None or e < best[0]:
-                best = (e, Rc, Tc)
-    _, R0, T0 = best
-    Rs[a], Ts[a] = R0.cpu().numpy(), T0.cpu().numpy()
+    # paddle of easy_02: handle pointing the wrong way). Refine it first, from several starting
+    # rotations (anchor_starts), keeping the best fit.
+    _, R0, T0 = best_fit(anchor_starts(R0, T0), T0, P, N, Kt, frame(a), tcfg)
+    Rs[a], Ts[a] = to_np(R0), to_np(T0)
 
     for order in (range(a, F), range(a, -1, -1)):         # forward, then backward
         R, T = R0, T0
         for t in order:
-            fd = FrameData(masks["object"][t], masks["hand"][t], depth[t], tcfg, device, rng)
+            fd = frame(t)
             visible[t] = fd.visible_px >= tcfg["min_visible_px"]
             if visible[t]:
                 R_prev, T_prev = R, T
                 R, T = fit_frame(R_prev, T_prev, P, N, Kt, fd, tcfg)
                 # lost? (fast motion, flip): restart from several rotations, keep the best fit
-                if frame_iou(R, T, mesh, K, masks["object"][t], masks["hand"][t]) < tcfg["relocalize_iou"]:
-                    best = (data_energy(R, T, P, N, Kt, fd, tcfg), R, T)
-                    for Rh in hypotheses(R_prev, tcfg["relocalize_random"], rng):
-                        Rc, Tc = fit_frame(Rh, T_prev, P, N, Kt, fd, tcfg)
-                        e = data_energy(Rc, Tc, P, N, Kt, fd, tcfg)
-                        # clearly better only: for a symmetric object a flipped pose fits just as
-                        # well, and switching to it would make the rotation jump for nothing
-                        if e < 0.8 * best[0]:
-                            best = (e, Rc, Tc)
-                    _, R, T = best
+                if frame_iou(to_np(R), to_np(T), mesh, K, masks["object"][t], masks["hand"][t]) \
+                        < tcfg["relocalize_iou"]:
+                    # clearly better only: for a symmetric object a flipped pose fits just as
+                    # well, and switching to it would make the rotation jump for nothing
+                    _, R, T = best_fit(hypotheses(R_prev, tcfg["relocalize_random"], rng), T_prev,
+                                       P, N, Kt, fd, tcfg, best=(data_energy(R, T, P, N, Kt, fd, tcfg), R, T),
+                                       margin=0.8)
                     relocalized[t] = True
-            Rs[t], Ts[t] = R.cpu().numpy(), T.cpu().numpy()
+            Rs[t], Ts[t] = to_np(R), to_np(T)
 
-    iou = np.zeros(F, np.float32)
-    for t in range(F):
-        V = mesh.vertices @ Rs[t].T + Ts[t]
-        sil = mesh_utils.silhouette(V, mesh.faces, K, masks["object"][t].shape)
-        # pixels hidden by the hand are not counted against the mesh
-        iou[t] = mesh_utils.iou(sil & ~masks["hand"][t], masks["object"][t])
+    iou = np.array([frame_iou(Rs[t], Ts[t], mesh, K, masks["object"][t], masks["hand"][t])
+                    for t in range(F)], np.float32)
     return Rs, Ts, iou, visible, relocalized
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
+    args, cfg = common.setup_step(__doc__)
     tcfg = cfg["track"]
-    common.seed_everything(cfg["seed"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    for vid in common.list_videos(cfg, args.videos):
-        wd = common.work_dir(cfg, vid)
-        if not os.path.exists(os.path.join(wd, "object_mesh.ply")):
-            print(f"{vid}: skipped, run step 4a first")
-            continue
+    needs = ["object_mesh.ply", "object_anchor.json", "intrinsics.json", "masks.npz", "depth.npy"]
+    for vid, wd in common.ready_videos(cfg, args.videos, needs, "run step 4a first"):
         mesh = trimesh.load(os.path.join(wd, "object_mesh.ply"), force="mesh")
-        anchor = json.load(open(os.path.join(wd, "object_anchor.json")))
-        K = np.array(json.load(open(os.path.join(wd, "intrinsics.json")))["K"])
-        masks = common.load_masks(os.path.join(wd, "masks.npz"))
-        depth = np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")
-
-        Rs, Ts, iou, visible, reloc = track_video(mesh, anchor, K, masks, depth, tcfg, device, cfg["seed"])
+        anchor = common.load_json(os.path.join(wd, "object_anchor.json"))
+        Rs, Ts, iou, visible, reloc = track_video(mesh, anchor, common.load_intrinsics(wd),
+                                                  common.load_work_masks(wd), common.load_depth(wd),
+                                                  tcfg, device, cfg["seed"])
         np.savez(os.path.join(wd, "object_pose.npz"), R=Rs, T=Ts, iou=iou, visible=visible, relocalized=reloc)
         steps = np.linalg.norm(np.diff(Ts, axis=0), axis=1) * 100
         print(f"{vid}: {len(Rs)} frames | object visible in {visible.mean() * 100:.0f}% | "

@@ -5,7 +5,6 @@
 
 Output: work/<video_id>/masks.npz with boolean arrays `hand` and `object` of shape (F, H, W).
 """
-import argparse
 import os
 
 import numpy as np
@@ -14,6 +13,7 @@ import torch
 import common
 
 OBJ_IDS = {"hand": 1, "object": 2}
+OBJ_NAMES = {v: k for k, v in OBJ_IDS.items()}
 
 
 def build_tracker():
@@ -46,25 +46,19 @@ def segment_video(tracker, frames_dir, prompts, num_frames):
                 reverse=reverse, propagate_preflight=not reverse):
             m = (video_res_masks > 0.0).squeeze(1).cpu().numpy()      # (num_objs, H, W)
             for i, oid in enumerate(obj_ids):
-                name = next(k for k, v in OBJ_IDS.items() if v == oid)
-                masks[name][t] = m[i]
+                masks[OBJ_NAMES[oid]][t] = m[i]
     tracker.clear_all_points_in_video(state)
     return masks, (H, W)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
-    common.seed_everything(cfg["seed"])
+    args, cfg = common.setup_step(__doc__)
     all_prompts = common.load_prompts(cfg)
     tracker = build_tracker()
 
     for vid in common.list_videos(cfg, args.videos):
         prompts = all_prompts.get(vid, {}).get("sam3", [])
-        targets = {p["target"] for p in prompts}
-        if targets != set(OBJ_IDS):
+        if {p["target"] for p in prompts} != set(OBJ_IDS):
             print(f"{vid}: skipped, prompts.json needs clicks for both 'hand' and 'object'")
             continue
         F = len(common.frame_paths(cfg, vid))

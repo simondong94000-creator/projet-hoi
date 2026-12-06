@@ -15,31 +15,33 @@ Outputs in work/<video_id>/:
   depth.npy         (F, H, W) float16, meters, 0 where invalid
   depth_scale.npy   (F,) scale applied to each frame in step 3
 """
-import argparse
 import json
 import math
 import os
 import warnings
 
-import cv2
 import numpy as np
 import torch
 
 import common
 
 
-def to_tensor(rgb, device):
+def load_frame(path, device):
+    """RGB frame -> (3, H, W) tensor in [0, 1], MoGe's input format."""
+    rgb = common.read_rgb(path)
     return torch.tensor(rgb / 255.0, dtype=torch.float32, device=device).permute(2, 0, 1)
+
+
+def infer(model, images, gcfg, **kw):
+    return model.infer(images, refine_steps=gcfg["refine_steps"], use_fp16=gcfg["use_fp16"], **kw)
 
 
 @torch.inference_mode()
 def estimate_fov(model, paths, n, gcfg, device):
     """Median horizontal FoV (degrees) over n frames spread across the video."""
-    idx = np.linspace(0, len(paths) - 1, min(n, len(paths))).round().astype(int)
     fovs = []
-    for i in idx:
-        out = model.infer(to_tensor(common.read_rgb(paths[i]), device),
-                          refine_steps=gcfg["refine_steps"], use_fp16=gcfg["use_fp16"])
+    for i in common.spread_indices(len(paths), n):
+        out = infer(model, load_frame(paths[i], device), gcfg)
         fx_norm = float(out["intrinsics"][0, 0])            # normalized by image width
         fovs.append(math.degrees(2 * math.atan(0.5 / fx_norm)))
     return float(np.median(fovs)), fovs
@@ -51,16 +53,14 @@ def intrinsics_from_fov(fov_x_deg, H, W):
 
 
 @torch.inference_mode()
-def predict_depth(model, paths, fov_x, gcfg, device, out_path):
-    H, W = common.read_rgb(paths[0]).shape[:2]
+def predict_depth(model, paths, fov_x, gcfg, device, hw):
     # in RAM (<0.5 GB per video), not a memmap: writing a memmap on Runpod's network volume
     # (/workspace) crashes with "Bus error"; the file is written once at the end with np.save
-    depth = np.zeros((len(paths), H, W), np.float16)
+    depth = np.zeros((len(paths), *hw), np.float16)
     bs = gcfg["batch_size"]
     for s in range(0, len(paths), bs):
-        batch = torch.stack([to_tensor(common.read_rgb(p), device) for p in paths[s:s + bs]])
-        out = model.infer(batch, fov_x=fov_x, refine_steps=gcfg["refine_steps"],
-                          use_fp16=gcfg["use_fp16"])
+        batch = torch.stack([load_frame(p, device) for p in paths[s:s + bs]])
+        out = infer(model, batch, gcfg, fov_x=fov_x)
         d = out["depth"].float()
         d = torch.where(out["mask"].bool() & torch.isfinite(d), d, torch.zeros_like(d))
         depth[s:s + len(batch)] = d.cpu().numpy().astype(np.float16)
@@ -70,15 +70,13 @@ def predict_depth(model, paths, fov_x, gcfg, device, out_path):
 def stabilize_scale(depth, masks, gcfg):
     """Rescale every frame so that its static background agrees with a reference depth."""
     F = depth.shape[0]
-    k = 2 * gcfg["bg_dilate_px"] + 1
-    kernel = np.ones((k, k), np.uint8)
     fg = masks["hand"] | masks["object"]
 
     def background(t):
-        return ~cv2.dilate(fg[t].astype(np.uint8), kernel).astype(bool) & (depth[t] > 0)
+        return ~common.dilate(fg[t], gcfg["bg_dilate_px"]) & (depth[t] > 0)
 
     # reference: per-pixel median over a few frames, background pixels only
-    ref_idx = np.linspace(0, F - 1, min(gcfg["num_ref_frames"], F)).round().astype(int)
+    ref_idx = common.spread_indices(F, gcfg["num_ref_frames"])
     stack = np.stack([np.where(background(t), depth[t].astype(np.float32), np.nan) for t in ref_idx])
     with warnings.catch_warnings():          # pixels never visible as background -> NaN
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -97,23 +95,14 @@ def stabilize_scale(depth, masks, gcfg):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
+    args, cfg = common.setup_step(__doc__)
     gcfg = cfg["geometry"]
-    common.seed_everything(cfg["seed"])
     device = torch.device("cuda")
 
     from moge.model.v3 import MoGeModel
     model = MoGeModel.from_pretrained(gcfg["moge_model"]).to(device).eval()
 
-    for vid in common.list_videos(cfg, args.videos):
-        wd = common.work_dir(cfg, vid)
-        mask_path = os.path.join(wd, "masks.npz")
-        if not os.path.exists(mask_path):
-            print(f"{vid}: skipped, run step 1 (masks) first")
-            continue
+    for vid, wd in common.ready_videos(cfg, args.videos, ["masks.npz"], "run step 1 (masks) first"):
         paths = common.frame_paths(cfg, vid)
         H, W = common.read_rgb(paths[0]).shape[:2]
 
@@ -122,8 +111,8 @@ def main():
         with open(os.path.join(wd, "intrinsics.json"), "w") as f:
             json.dump({"K": K.tolist(), "fov_x_deg": fov_x, "fov_samples": fovs}, f, indent=1)
 
-        depth = predict_depth(model, paths, fov_x, gcfg, device, os.path.join(wd, "depth.npy"))
-        scales = stabilize_scale(depth, common.load_masks(mask_path), gcfg)
+        depth = predict_depth(model, paths, fov_x, gcfg, device, (H, W))
+        scales = stabilize_scale(depth, common.load_work_masks(wd), gcfg)
         np.save(os.path.join(wd, "depth.npy"), depth)
         np.save(os.path.join(wd, "depth_scale.npy"), scales)
         print(f"{vid}: fov_x={fov_x:.1f} deg (spread {np.std(fovs):.1f}), fx={K[0, 0]:.0f}px, "

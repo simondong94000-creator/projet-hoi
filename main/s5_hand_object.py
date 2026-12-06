@@ -18,18 +18,17 @@ Energy (same recipe as SMPLify-X, lecture 11: data/physics terms + priors):
   * contact: in frames where the hand and object masks touch in 2D, the closest hand vertices
     must lie on the object surface (robust Geman-McClure, a wrong contact frame cannot pull far)
 """
-import argparse
-import json
 import os
 
-import cv2
 import numpy as np
 import torch
 import trimesh
 from scipy.ndimage import distance_transform_edt
 
 import common
-from track_filter import clean_object_track, interp_nan
+from mano_utils import load_mano, mano_forward, move_along_rays, wrist_at_origin
+from track_filter import (clean_object_track, interp_nan, moving_average, project_to_rotation,
+                          running_nanmedian)
 
 DEFAULTS = {
     "sdf_cells": 64,          # voxels along the longest side of the object
@@ -75,62 +74,55 @@ class ObjectSDF:
         return s.reshape(p.shape[:-1]) + torch.linalg.norm(p - q, dim=-1)
 
 
+def to_mesh_frame(R, X, T):
+    """(F,V,3) camera-frame points -> mesh frame: R^T (X - T), frame by frame."""
+    return torch.einsum("fji,fvj->fvi", R, X - T[:, None])
+
+
+def closest(s, k):
+    """The k smallest signed distances per frame (deepest / closest vertices)."""
+    return s.topk(k, dim=1, largest=False).values
+
+
+def geman_mcclure(x, s):
+    """Geman-McClure robust loss (lecture 11). Deliberately not shared with step 4b: writing x ** 2
+    (not x * x) fixes the rounding of the gradients, hence the result of the optimisation."""
+    return x ** 2 / (x ** 2 + s ** 2)
+
+
 # ---------------------------------------------------------------- inputs
-def per_frame_hand_transl(h, pose, mano_dir, window):
+def per_frame_hand_transl(h, pose, mano, window):
     """Hand depth from MoGe in every frame instead of one constant ratio for the video.
 
     hand.npz keeps HaPTIC's own translation and, per frame, the ratio MoGe depth / HaPTIC depth
     on the hand pixels. The ratio is smoothed in time (running median, then running mean), and the
     wrist is moved along its camera ray by it: the 2D position of the hand does not change."""
-    from track_filter import running_nanmedian
     r = np.asarray(h["depth_ratio"], dtype=np.float64)
     if not np.isfinite(r).any():
         return np.asarray(h["transl"], dtype=np.float64)
-    r = running_nanmedian(r, window)
-    idx = np.arange(len(r)); ok = np.isfinite(r)
-    r = np.interp(idx, idx[ok], r[ok])
-    k = np.ones(window) / window
-    r = np.convolve(np.pad(r, window // 2, mode="edge"), k, mode="valid")[:len(r)]
+    r = moving_average(interp_nan(running_nanmedian(r, window)), window)
     t_raw = interp_nan(h["transl_haptic"])
-    j0 = mano_vertices(pose, h["betas"], np.zeros_like(t_raw), mano_dir, joints=True)[:, 0]
-    return r[:, None] * (j0 + t_raw) - j0
-
-
-def mano_vertices(pose, betas, transl, mano_dir, joints=False):
-    import smplx
-    mano = smplx.MANO(mano_dir, is_rhand=True, use_pca=False, flat_hand_mean=True)
-    pose = torch.as_tensor(pose, dtype=torch.float32)
-    with torch.no_grad():
-        out = mano(global_orient=pose[:, :3], hand_pose=pose[:, 3:],
-                   betas=torch.as_tensor(betas, dtype=torch.float32)[None].expand(len(pose), -1),
-                   transl=torch.as_tensor(transl, dtype=torch.float32))
-    return out.joints.numpy() if joints else out.vertices.numpy()
+    return move_along_rays(t_raw, wrist_at_origin(mano, pose, h["betas"]), r)
 
 
 def contact_frames(hand_masks, obj_masks, dilate_px, min_px):
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
     c = np.zeros(len(hand_masks), bool)
     for t in range(len(hand_masks)):
         if hand_masks[t].any() and obj_masks[t].any():
-            near = cv2.dilate(hand_masks[t].astype(np.uint8), kernel) > 0
+            near = common.dilate(hand_masks[t], dilate_px, ellipse=True)
             c[t] = (near & obj_masks[t]).sum() >= min_px
     return c
-
-
-def gm(x, s):
-    return x ** 2 / (x ** 2 + s ** 2)
 
 
 # ---------------------------------------------------------------- optimisation
 def interaction_stats(sdf, Vh, R, T, contact, k):
     """Per frame: deepest penetration and distance of the closest hand vertex (cm)."""
     with torch.no_grad():
-        p = torch.einsum("fji,fvj->fvi", R, Vh - T[:, None])    # R^T (v - T): mesh frame
-        s = sdf(p) * 100
+        s = sdf(to_mesh_frame(R, Vh, T)) * 100
         pen = (-s).clamp(min=0).amax(1)
-        closest = s.topk(k, dim=1, largest=False).values.mean(1)
+        near = closest(s, k).mean(1)
     c = torch.as_tensor(contact, device=s.device)
-    touch = (closest.abs() < 1.0) & (pen < 0.5)
+    touch = (near.abs() < 1.0) & (pen < 0.5)
     return {"contact frames": int(c.sum()),
             "touching (<1 cm, no sinking)": f"{(touch & c).sum().item()}/{int(c.sum())}",
             "max penetration cm": round(pen.max().item(), 2),
@@ -153,11 +145,10 @@ def optimise(sdf, Vh, R, T, contact, p, device):
         opt.zero_grad()
         T2 = T + a[:, None] * ray
         dh = c + b[:, None] * hray                              # (F, 3)
-        p_obj = torch.einsum("fji,fvj->fvi", R, Vh + dh[:, None] - T2[:, None])
-        s = sdf(p_obj) * 100                                    # cm, < 0 inside
-        closest = s.topk(p["contact_k"], dim=1, largest=False).values   # deepest / closest vertices
-        e_pen = (-closest - p["pen_margin_cm"]).clamp(min=0).pow(2).mean(1).mean()
-        e_con = gm(closest, p["contact_sigma_cm"]).mean(1)
+        s = sdf(to_mesh_frame(R, Vh + dh[:, None], T2)) * 100   # cm, < 0 inside
+        near = closest(s, p["contact_k"])                       # deepest / closest vertices
+        e_pen = (-near - p["pen_margin_cm"]).clamp(min=0).pow(2).mean(1).mean()
+        e_con = geman_mcclure(near, p["contact_sigma_cm"]).mean(1)
         e_con = (e_con * cmask).sum() / cmask.sum().clamp(min=1)
         acc = (T2[2:] - 2 * T2[1:-1] + T2[:-2]) * 100
         acc_h = (b[2:] - 2 * b[1:-1] + b[:-2]) * 100
@@ -174,32 +165,22 @@ def optimise(sdf, Vh, R, T, contact, p, device):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
+    args, cfg = common.setup_step(__doc__)
     p = dict(DEFAULTS, **(cfg.get("hoi") or {}))
-    common.seed_everything(cfg["seed"])
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    mano_dir = os.path.join(common.ROOT, "mano_models")
+    mano = load_mano()
 
-    for vid in common.list_videos(cfg, args.videos):
-        wd = common.work_dir(cfg, vid)
-        need = ["hand.npz", "object_pose.npz", "object_mesh.ply", "masks.npz"]
-        if not all(os.path.exists(os.path.join(wd, n)) for n in need):
-            print(f"{vid}: skipped, run steps 1-5 first")
-            continue
+    needs = ["hand.npz", "object_pose.npz", "object_mesh.ply", "masks.npz"]
+    for vid, wd in common.ready_videos(cfg, args.videos, needs, "run steps 1-5 first"):
         h = np.load(os.path.join(wd, "hand.npz"))
         o = np.load(os.path.join(wd, "object_pose.npz"))
-        masks = common.load_masks(os.path.join(wd, "masks.npz"))
+        masks = common.load_work_masks(wd)
 
         pose, h_transl = interp_nan(h["pose"]), interp_nan(h["transl"])
         if p["hand_depth"] == "per_frame" and "transl_haptic" in h.files:
-            h_transl = per_frame_hand_transl(h, pose, mano_dir, int(p["hand_depth_window"]))
-        R, T, st = clean_object_track(o["R"], o["T"], o["iou"], cfg.get("filter"))
-        U, _, Vt = np.linalg.svd(R)                              # back onto SO(3) after interpolation
-        D = np.ones((len(R), 3)); D[:, 2] = np.sign(np.linalg.det(U @ Vt))
-        R = np.einsum("fij,fj,fjk->fik", U, D, Vt)
+            h_transl = per_frame_hand_transl(h, pose, mano, int(p["hand_depth_window"]))
+        R, T, _ = clean_object_track(o["R"], o["T"], o["iou"], cfg.get("filter"))
+        R = project_to_rotation(R)                               # back onto SO(3) after interpolation
 
         mesh = trimesh.load(os.path.join(wd, "object_mesh.ply"), force="mesh")
         sdf = ObjectSDF(mesh, p["sdf_cells"], p["sdf_pad"], device)
@@ -207,7 +188,7 @@ def main():
         if "valid" in h.files:
             contact &= h["valid"].astype(bool)
 
-        Vh = torch.tensor(mano_vertices(pose, h["betas"], h_transl, mano_dir), device=device)
+        Vh = torch.tensor(mano_forward(mano, pose, h["betas"], h_transl)[0], device=device)
         Rt = torch.tensor(R, dtype=torch.float32, device=device)
         Tt = torch.tensor(T, dtype=torch.float32, device=device)
 

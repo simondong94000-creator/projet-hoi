@@ -1,7 +1,9 @@
 """Extract the frames of every video in data/ into data/<video_id>/frames/{t:06d}.jpg (README §3).
 
-    python tools/extract_frames.py              # every video file in data/
-    python tools/extract_frames.py --overwrite  # re-extract even if frames/ already exists
+    python main/extract_frames.py              # every video file in data/
+    python main/extract_frames.py --overwrite  # re-extract even if frames/ already exists
+
+main/run_all.sh runs it when a video of data/ has no frames/ folder yet.
 """
 import argparse
 import glob
@@ -39,6 +41,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # data/ is at the repository root
 
     videos = sorted(p for p in glob.glob(os.path.join(DATA_DIR, "*")) if p.endswith(VIDEO_EXTS))
     if not videos:

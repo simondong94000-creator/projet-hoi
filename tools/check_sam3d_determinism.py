@@ -5,14 +5,10 @@
 Run it twice (two separate processes) and compare the printed fingerprints too.
 """
 import argparse
-import json
-import os
-import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main"))
-import s4a_object_mesh as s4a          # sets CUBLAS_WORKSPACE_CONFIG before torch
-import numpy as np
-import common
+from check_utils import common  # makes main/ importable (without importing torch)
+import s4a_object_mesh as s4a   # noqa: E402  sets CUBLAS_WORKSPACE_CONFIG before torch
+import numpy as np  # noqa: E402
 
 
 def main():
@@ -22,17 +18,14 @@ def main():
     cfg = common.load_config()
     ocfg = cfg["object"]
     s4a.make_deterministic()
-    sdir = os.path.join(common.ROOT, ocfg["sam3d_dir"])
-    sys.path.insert(0, os.path.join(sdir, "notebook")); sys.path.insert(0, sdir)
-    from inference import Inference
-    model = Inference(os.path.join(sdir, ocfg["sam3d_config"]), compile=False)
+    model = s4a.load_sam3d(ocfg)
 
     wd = common.work_dir(cfg, args.video)
-    K = np.array(json.load(open(os.path.join(wd, "intrinsics.json")))["K"])
-    masks = common.load_masks(os.path.join(wd, "masks.npz"))
+    K = common.load_intrinsics(wd)
+    masks = common.load_work_masks(wd)
     t = int(common.load_prompts(cfg)[args.video]["sam3d_frame"])
     image = common.read_rgb(common.frame_paths(cfg, args.video)[t])
-    depth = np.asarray(np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")[t])
+    depth = np.asarray(common.load_depth(wd)[t])
     runs = []
     for i in range(2):
         mesh, raw, axes, _, iou = s4a.reconstruct(model, image, masks["object"][t], depth, K, ocfg)

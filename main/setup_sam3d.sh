@@ -2,36 +2,29 @@
 # SAM 3D Objects environment (step 4a), resumable and saved for the next pod restarts.
 #
 #   cd /root/projet-hoi
-#   nohup bash setup_sam3d.sh > setup_sam3d.log 2>&1 &     # keeps running if you close the browser
-#   tail -f setup_sam3d.log                                # follow it (Ctrl+C only stops the display)
+#   nohup bash main/setup_sam3d.sh > setup_sam3d.log 2>&1 &   # keeps running if you close the browser
+#   tail -f setup_sam3d.log                                  # follow it (Ctrl+C only stops the display)
 #
 # First time: full install (long: pytorch3d compiles), then the finished environment is saved as
 # one file in /workspace. Next times: that file is unpacked in a few minutes, nothing is rebuilt.
 # Re-running after a crash skips the steps that are already done.
 # Before the first run: request access on https://huggingface.co/facebook/sam-3d-objects and log in
 #   python3 -c "from huggingface_hub import login; login()"   (or put the token in HF_TOKEN)
-# Paths: Runpod by default. On another machine (AWS, GCP, ...), before running:
-#   export HOI_HOME=$HOME                 # where the venvs, miniforge and caches go (Runpod: /root)
-#   export HOI_STORE=/data/hoi_data       # persistent folder: data, work, weights (Runpod: /workspace/hoi_data)
-HOI_HOME="${HOI_HOME:-/root}"
-HOI_STORE="${HOI_STORE:-/workspace/hoi_data}"
-SUDO=""; [ "$(id -u)" != 0 ] && SUDO=sudo
+# Machine other than Runpod: see HOI_HOME / HOI_STORE in main/hoi_env.sh.
+cd "$(dirname "$0")/.."            # repository root (main/ is inside it)
+source main/hoi_env.sh
 set -e
-cd "$(dirname "$0")"
 REPO=$(pwd)
-STORE="$HOI_STORE"
-PACK=$STORE/envs/sam3d-objects.tar
-ENV=$HOI_HOME/miniforge3/envs/sam3d-objects
+PACK=$HOI_STORE/envs/sam3d-objects.tar
+ENV=$ENV_SAM3D
 SDIR=$REPO/submodules/sam-3d-objects
-export UV_CACHE_DIR=$HOI_HOME/.cache/uv
 # compiling pytorch3d/CUDA code runs one compiler per core, each using 1-3 GB of RAM: on a pod
-# that exhausts the memory (OOM). Limit the parallel jobs (override: MAX_JOBS=2 bash setup_sam3d.sh)
+# that exhausts the memory (OOM). Limit the parallel jobs (override: MAX_JOBS=2 bash main/setup_sam3d.sh)
 export MAX_JOBS=${MAX_JOBS:-4}
 # SAM 3D needs exactly torch 2.5.1 and numpy<2 (kaolin): forbid later installs from replacing them
 printf "torch==2.5.1\ntorchvision==0.20.1\ntorchaudio==2.5.1\nnumpy<2\nsetuptools<81\nhuggingface_hub<1.0\n" > $HOI_HOME/sam3d_constraints.txt
 export PIP_CONSTRAINT=$HOI_HOME/sam3d_constraints.txt
 export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu121"   # no pypi.ngc.nvidia.com (unreachable)
-say() { echo -e "\n=== $(date +%H:%M) $1"; }
 has() { "$ENV/bin/python" -c "import $1" 2> /dev/null; }
 
 say "code"
@@ -43,8 +36,7 @@ if [ ! -x $HOI_HOME/miniforge3/bin/conda ]; then
   bash /tmp/mf.sh -b -p $HOI_HOME/miniforge3
 fi
 source $HOI_HOME/miniforge3/bin/activate
-export PATH="$HOME/.local/bin:$PATH"
-command -v uv > /dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+ensure_uv
 
 if [ ! -x "$ENV/bin/python" ] && [ -f "$PACK" ]; then
   say "FAST PATH: unpacking the saved environment $PACK"
@@ -56,11 +48,8 @@ fi
 conda activate "$ENV"          # by path: works even if conda does not list the env by name
 cd "$SDIR"
 # the unpacked env can lose its CA bundle: pip then fails with CERTIFICATE_VERIFY_FAILED.
-# Use the system bundle of the pod.
-if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
-  export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt PIP_CERT=/etc/ssl/certs/ca-certificates.crt \
-         REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-fi
+# Use the system bundle of the pod (after the conda activation).
+use_system_certs
 # the sam3d_objects package itself (not kept in the saved file): its build backend (hatchling)
 # is not in the env, so instead of "pip install -e ." put the source folder on the import path
 SITE=$("$ENV/bin/python" -c "import site; print(site.getsitepackages()[0])")
@@ -109,15 +98,15 @@ pip cache purge > /dev/null 2>&1 || true
 conda clean -a -y > /dev/null 2>&1 || true
 rm -rf $HOI_HOME/.cache/uv
 
-say "weights (once, into $STORE)"
-if [ ! -f "$STORE/sam3d-download/checkpoints/pipeline.yaml" ]; then
-  python -c "from huggingface_hub import snapshot_download; snapshot_download('facebook/sam-3d-objects', repo_type='model', local_dir='$STORE/sam3d-download', max_workers=1)"
+say "weights (once, into $HOI_STORE)"
+if [ ! -f "$HOI_STORE/sam3d-download/checkpoints/pipeline.yaml" ]; then
+  python -c "from huggingface_hub import snapshot_download; snapshot_download('facebook/sam-3d-objects', repo_type='model', local_dir='$HOI_STORE/sam3d-download', max_workers=1)"
 fi
-mkdir -p checkpoints && ln -sfn "$STORE/sam3d-download/checkpoints" checkpoints/hf
+mkdir -p checkpoints && ln -sfn "$HOI_STORE/sam3d-download/checkpoints" checkpoints/hf
 
 if [ ! -f "$PACK" ]; then
   say "saving the finished environment to $PACK (for the next restarts)"
-  mkdir -p "$STORE/envs"
+  mkdir -p "$HOI_STORE/envs"
   # conda-pack writes to /tmp then moves the file with its timestamps, which /workspace refuses:
   # pack locally, then a plain cp (no metadata) to /workspace
   "$ENV/bin/conda-pack" -p "$ENV" --format tar --ignore-editable-packages --ignore-missing-files -o $HOI_HOME/sam3d-objects.tar

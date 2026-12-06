@@ -7,6 +7,7 @@ import trimesh
 CV_TO_P3D = np.array([-1.0, -1.0, 1.0])
 
 
+# ---- camera --------------------------------------------------------------------------
 def depth_to_points(depth, K):
     """(H,W) metric depth -> (H,W,3) OpenCV camera points, NaN where depth is invalid."""
     H, W = depth.shape
@@ -17,14 +18,19 @@ def depth_to_points(depth, K):
     return pts
 
 
+def project_points(X, K):
+    """(N,3) camera-frame points -> (N,2) pixels. z is clamped to 1e-6 (no division by zero), so
+    the caller must filter out points behind the camera."""
+    return X[:, :2] / np.clip(X[:, 2:3], 1e-6, None) * K[[0, 1], [0, 1]] + K[[0, 1], [2, 2]]
+
+
 def silhouette(verts_cam, faces, K, hw):
     """Binary silhouette of a camera-frame mesh (filled projected triangles)."""
     H, W = hw
-    z = verts_cam[:, 2]
-    uv = verts_cam[:, :2] / np.clip(z[:, None], 1e-6, None) * K[[0, 1], [0, 1]] + K[[0, 1], [2, 2]]
+    uv = project_points(verts_cam, K)
     img = np.zeros((H, W), np.uint8)
     tri = np.round(uv[faces] * 8).astype(np.int32)          # sub-pixel precision (shift=3)
-    ok = (z[faces] > 0).all(1)
+    ok = (verts_cam[faces, 2] > 0).all(1)
     for t in tri[ok]:                 # one call per triangle: fillPoly on a list would XOR overlaps
         cv2.fillConvexPoly(img, t, 1, shift=3)
     return img.astype(bool)
@@ -34,6 +40,7 @@ def iou(a, b):
     return (a & b).sum() / max((a | b).sum(), 1)
 
 
+# ---- mesh clean-up -------------------------------------------------------------------
 def largest_component(mesh):
     parts = mesh.split(only_watertight=False)
     return max(parts, key=lambda m: m.area) if len(parts) > 1 else mesh

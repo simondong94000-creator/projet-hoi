@@ -3,7 +3,8 @@
     python main/s3_hand.py                 # every video that has step-1/2 outputs
     python main/s3_hand.py --videos easy_01
 
-Runs in the HaPTIC environment (Python 3.10, torch 2.1, pytorch3d), see docs/setup_haptic.md.
+Runs in the HaPTIC environment (Python 3.10, torch 2.1, pytorch3d), created by main/setup_pod.sh;
+HaPTIC model and MANO file: see main/README.md.
 
 What it does, per video:
   1. hand box per frame from the SAM3 hand mask (instead of HaPTIC's detector + ViTPose);
@@ -15,8 +16,6 @@ What it does, per video:
 
 Output: work/<video_id>/hand.npz  with pose (F,48), betas (10,), transl (F,3), valid (F,)
 """
-import argparse
-import json
 import os
 import sys
 
@@ -25,12 +24,15 @@ import torch
 from scipy.spatial.transform import Rotation
 
 import common
+import mesh_utils
+from mano_utils import load_mano, mano_forward, move_along_rays, wrist_at_origin
+from track_filter import interp_nan, moving_average
 
 
 # ---------------------------------------------------------------- hand boxes from masks
 def boxes_from_mask(hand_masks, min_px, smooth):
     F = len(hand_masks)
-    box = np.zeros((F, 4))
+    box = np.full((F, 4), np.nan)
     valid = np.zeros(F, bool)
     for t, m in enumerate(hand_masks):
         ys, xs = np.nonzero(m)
@@ -39,14 +41,9 @@ def boxes_from_mask(hand_masks, min_px, smooth):
             valid[t] = True
     if not valid.any():
         raise RuntimeError("the hand mask is empty in every frame")
-    idx = np.arange(F)
-    for k in range(4):                      # fill frames without a hand by interpolation
-        box[:, k] = np.interp(idx, idx[valid], box[valid, k])
+    box = interp_nan(box)                   # fill frames without a hand by interpolation
     if smooth > 1:                          # light temporal smoothing of the box
-        kern = np.ones(smooth) / smooth
-        pad = smooth // 2
-        box = np.stack([np.convolve(np.pad(box[:, k], pad, mode="edge"), kern, "valid")
-                        for k in range(4)], 1)
+        box = moving_average(box, smooth)
     center = np.stack([(box[:, 0] + box[:, 2]) / 2, (box[:, 1] + box[:, 3]) / 2], 1)
     wh = np.stack([box[:, 2] - box[:, 0], box[:, 3] - box[:, 1]], 1)
     return center, wh, valid
@@ -70,6 +67,23 @@ def make_seq(video_id, fdir, F, K, center, wh, box_scale, valid):
 
 
 # ---------------------------------------------------------------- HaPTIC inference
+def load_haptic(hcfg, device):
+    """HaPTIC model; moves into HaPTIC's folder, which uses paths relative to itself."""
+    hdir = os.path.join(common.ROOT, hcfg["haptic_dir"])
+    sys.path.insert(0, hdir)
+    os.chdir(hdir)
+    from demo import load_haptic_model
+    import haptic.models.haptic  # noqa: F401  (imported explicitly before loading the model)
+    from omegaconf import OmegaConf
+    ckpt = os.path.join(hdir, hcfg["haptic_ckpt"])
+    mcfg = OmegaConf.load(ckpt.split("/checkpoints")[0] + "/config.yaml")
+    for key in ("MODEL_PATH", "MEAN_PARAMS"):
+        p = mcfg.MANO.get(key)
+        if p and not os.path.exists(p):
+            sys.exit(f"HaPTIC needs {os.path.join(hdir, p)} (see main/README.md)")
+    return load_haptic_model(ckpt, device)
+
+
 @torch.no_grad()
 def run_haptic(model, seq, F, device):
     """Same steps as infer_seq() in HaPTIC's demo.py, collected per frame."""
@@ -110,27 +124,12 @@ def run_haptic(model, seq, F, device):
 
 
 # ---------------------------------------------------------------- course MANO convention
-def course_mano(mano_dir, device):
-    import smplx
-    return smplx.MANO(mano_dir, is_rhand=True, use_pca=False, flat_hand_mean=True).to(device)
-
-
-@torch.no_grad()
-def mano_forward(mano, pose, betas, transl, device):
-    f = lambda a: torch.as_tensor(a, dtype=torch.float32, device=device)
-    out = mano(global_orient=f(pose[:, :3]), hand_pose=f(pose[:, 3:]),
-               betas=f(betas).expand(len(pose), -1) if np.ndim(betas) == 1 else f(betas),
-               transl=f(transl))
-    return out.vertices.cpu().numpy(), out.joints.cpu().numpy()
-
-
-def to_course_convention(raw, mano, device):
+def to_course_convention(raw, mano):
     F = len(raw["rot"])
     pose = Rotation.from_matrix(raw["rot"].reshape(-1, 3, 3)).as_rotvec().reshape(F, 48)
-    zeros = np.zeros((F, 3))
 
     # check: our MANO (flat_hand_mean=True) must give the same mesh as HaPTIC's own MANO layer
-    v_ours, _ = mano_forward(mano, pose, raw["betas"], zeros, device)
+    v_ours, j_frame = mano_forward(mano, pose, raw["betas"], np.zeros((F, 3)))
     conv_err = np.abs(v_ours - raw["verts0"]).max()
 
     # HaPTIC places the zero-translation mesh with a pure translation -> that is smplx `transl`
@@ -138,9 +137,7 @@ def to_course_convention(raw, mano, device):
 
     # one hand shape for the video; keep the root joint (wrist) where it was
     betas = raw["betas"].mean(0)
-    _, j_frame = mano_forward(mano, pose, raw["betas"], zeros, device)
-    _, j_mean = mano_forward(mano, pose, betas, zeros, device)
-    transl = transl + j_frame[:, 0] - j_mean[:, 0]
+    transl = transl + j_frame[:, 0] - wrist_at_origin(mano, pose, betas)
     return pose, betas, transl, conv_err
 
 
@@ -151,8 +148,7 @@ def depth_ratio(verts, depth, hand_masks, K, valid):
     ratios = np.full(F, np.nan)
     for t in np.nonzero(valid)[0]:
         X = verts[t]
-        u = np.round(K[0, 0] * X[:, 0] / X[:, 2] + K[0, 2]).astype(int)
-        v = np.round(K[1, 1] * X[:, 1] / X[:, 2] + K[1, 2]).astype(int)
+        u, v = np.round(mesh_utils.project_points(X, K)).astype(int).T
         ok = (u >= 0) & (u < W) & (v >= 0) & (v < H) & (X[:, 2] > 0)
         u, v, z = u[ok], v[ok], X[ok, 2]
         d = depth[t][v, u].astype(np.float32)
@@ -162,59 +158,30 @@ def depth_ratio(verts, depth, hand_masks, K, valid):
     return ratios
 
 
-def move_along_rays(transl, joints_root, s):
-    """Scale the hand position by s from the camera centre (keeps its 2D projection)."""
-    root = joints_root + transl                      # wrist in the camera frame
-    return s * root - joints_root
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
+    args, cfg = common.setup_step(__doc__)
     hcfg = cfg["hand"]
-    common.seed_everything(cfg["seed"])
     device = torch.device("cuda")
+    model = load_haptic(hcfg, device)
+    mano = load_mano(device=device)
 
-    # HaPTIC uses paths relative to its own folder
-    hdir = os.path.join(common.ROOT, hcfg["haptic_dir"])
-    sys.path.insert(0, hdir)
-    os.chdir(hdir)
-    from demo import load_haptic_model
-    import haptic.models.haptic as haptic_module
-    from omegaconf import OmegaConf
-    ckpt = os.path.join(hdir, hcfg["haptic_ckpt"])
-    mcfg = OmegaConf.load(ckpt.split("/checkpoints")[0] + "/config.yaml")
-    for key in ("MODEL_PATH", "MEAN_PARAMS"):
-        p = mcfg.MANO.get(key)
-        if p and not os.path.exists(p):
-            sys.exit(f"HaPTIC needs {os.path.join(hdir, p)} (see docs/setup_haptic.md)")
-    model = load_haptic_model(ckpt, device)
-    mano = course_mano(os.path.join(common.ROOT, "mano_models"), device)
-
-    for vid in common.list_videos(cfg, args.videos):
-        wd = common.work_dir(cfg, vid)
-        if not os.path.exists(os.path.join(wd, "depth.npy")):
-            print(f"{vid}: skipped, run steps 1-2 first")
-            continue
+    needs = ["masks.npz", "intrinsics.json", "depth.npy"]
+    for vid, wd in common.ready_videos(cfg, args.videos, needs, "run steps 1-2 first"):
         F = len(common.frame_paths(cfg, vid))
-        K = np.array(json.load(open(os.path.join(wd, "intrinsics.json")))["K"])
-        hand_masks = common.load_masks(os.path.join(wd, "masks.npz"))["hand"]
+        K = common.load_intrinsics(wd)
+        hand_masks = common.load_work_masks(wd)["hand"]
 
         center, wh, valid = boxes_from_mask(hand_masks, hcfg["min_mask_px"], hcfg["box_smooth"])
         seq = make_seq(vid, common.frames_dir(cfg, vid), F, K, center, wh, hcfg["box_scale"], valid)
         raw = run_haptic(model, seq, F, device)
-        pose, betas, transl, conv_err = to_course_convention(raw, mano, device)
+        pose, betas, transl, conv_err = to_course_convention(raw, mano)
 
-        verts, joints = mano_forward(mano, pose, betas, transl, device)
-        depth = np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")
-        ratios = depth_ratio(verts, depth, hand_masks, K, valid)
+        verts, _ = mano_forward(mano, pose, betas, transl)
+        ratios = depth_ratio(verts, common.load_depth(wd), hand_masks, K, valid)
         s = float(np.nanmedian(ratios)) if np.isfinite(ratios).any() else 1.0
         transl_raw = transl.copy()
         if hcfg["align_to_depth"]:
-            _, j0 = mano_forward(mano, pose, betas, np.zeros_like(transl), device)
-            transl = move_along_rays(transl, j0[:, 0], s)
+            transl = move_along_rays(transl, wrist_at_origin(mano, pose, betas), s)
 
         np.savez(os.path.join(wd, "hand.npz"), pose=pose, betas=betas, transl=transl,
                  transl_haptic=transl_raw, valid=valid, depth_ratio=ratios)

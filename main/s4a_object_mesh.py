@@ -3,7 +3,7 @@
     python main/s4a_object_mesh.py                 # every video with steps 1-2 done
     python main/s4a_object_mesh.py --videos easy_01
 
-Runs in the SAM 3D Objects environment (see docs/setup_sam3d.md).
+Runs in the SAM 3D Objects environment, created by main/setup_sam3d.sh.
 
 Per video:
   1. anchor frame: "sam3d_frame" in main/prompts.json if given (manual frame choice is allowed,
@@ -21,7 +21,6 @@ Outputs in work/<video_id>/:
   object_anchor.json  {"frame", "R" (3x3, = identity), "t" (centroid in the camera), "iou", ...}
   object_raw.ply      SAM 3D mesh in the camera frame before cleaning (for inspection)
 """
-import argparse
 import json
 import os
 import sys
@@ -38,40 +37,29 @@ import mesh_utils
 A_ZUP_TO_YUP = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=np.float64)
 
 
-def pick_anchor(obj_masks, hand_masks, prompts, near_px=25):
-    """Anchor frame for SAM 3D: the object must be fully visible, i.e. not touched by the hand.
-
-    Among frames where the object mask stays more than near_px pixels away from the hand mask,
-    take the one with the largest object mask (closest view). If the hand is always near the
-    object, fall back to the largest mask. "sam3d_frame" in prompts.json overrides (README §4).
-    """
-    import cv2
-    if "sam3d_frame" in prompts:
-        return int(prompts["sam3d_frame"]), "manual"
-    k = np.ones((2 * near_px + 1, 2 * near_px + 1), np.uint8)
-    area = obj_masks.reshape(len(obj_masks), -1).sum(1).astype(float)
-    free = np.array([not (cv2.dilate(h.astype(np.uint8), k).astype(bool) & o).any()
-                     for o, h in zip(obj_masks, hand_masks)])
-    ok = free & (area > 0.5 * np.median(area[area > 0]))
-    if ok.any():
-        return int(np.where(ok, area, -1).argmax()), "largest unoccluded object mask"
-    return int(area.argmax()), "largest object mask (hand always close)"
-
-
+# ---------------------------------------------------------------- anchor frame choice
 def anchor_candidates(obj_masks, hand_masks, prompts, n, near_px=25, min_gap=15):
-    """Up to n anchor frames to try: the manual frame (if any), then unoccluded frames with large
-    object masks, at least min_gap frames apart (different views of the object). The final anchor
-    is the trial whose mesh silhouette best matches the SAM3 mask (no ground truth involved)."""
-    import cv2
-    first, how = pick_anchor(obj_masks, hand_masks, prompts, near_px)
-    out = [(first, how)]
-    if n <= 1 or how == "manual":          # a frame chosen by hand (README §4) is used as is
-        return out
-    k = np.ones((2 * near_px + 1, 2 * near_px + 1), np.uint8)
+    """Up to n anchor frames to try, best first.
+
+    The object must be fully visible, i.e. not touched by the hand. First frame: among frames
+    where the object mask stays more than near_px pixels away from the hand mask, the one with the
+    largest object mask (closest view); if the hand is always near the object, the largest mask.
+    "sam3d_frame" in prompts.json overrides it (README §4) and is then used alone. Then: other
+    unoccluded frames with large object masks, at least min_gap frames apart (different views of
+    the object). The final anchor is the trial whose mesh silhouette best matches the SAM3 mask
+    (no ground truth involved).
+    """
+    if "sam3d_frame" in prompts:
+        return [(int(prompts["sam3d_frame"]), "manual")]
     area = obj_masks.reshape(len(obj_masks), -1).sum(1).astype(float)
-    free = np.array([not (cv2.dilate(h.astype(np.uint8), k).astype(bool) & o).any()
-                     for o, h in zip(obj_masks, hand_masks)])
+    free = np.array([not (common.dilate(h, near_px) & o).any() for o, h in zip(obj_masks, hand_masks)])
     big = area > 0.5 * np.median(area[area > 0])
+    if (free & big).any():
+        out = [(int(np.where(free & big, area, -1).argmax()), "largest unoccluded object mask")]
+    else:
+        out = [(int(area.argmax()), "largest object mask (hand always close)")]
+    if n <= 1:
+        return out
     for pool, label in ((free & big, "unoccluded"), (big, "large mask")):
         for t in np.argsort(-np.where(pool, area, -1)):
             if len(out) >= n or not pool[t]:
@@ -81,12 +69,21 @@ def anchor_candidates(obj_masks, hand_masks, prompts, n, near_px=25, min_gap=15)
     return out
 
 
+# ---------------------------------------------------------------- SAM 3D Objects
 def make_deterministic():
     """Ask torch for deterministic GPU kernels (SAM 3D otherwise gives a different mesh at each
     run, even with the same seed). warn_only: ops without a deterministic version still run."""
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def load_sam3d(ocfg):
+    sdir = os.path.join(common.ROOT, ocfg["sam3d_dir"])
+    sys.path.insert(0, os.path.join(sdir, "notebook"))
+    sys.path.insert(0, sdir)
+    from inference import Inference
+    return Inference(os.path.join(sdir, ocfg["sam3d_config"]), compile=False)
 
 
 def reconstruct(model, image, mask, depth, K, ocfg):
@@ -144,67 +141,62 @@ def pick_candidate(cands, faces, K, mask):
     return best, scores
 
 
+# ---------------------------------------------------------------- one video
+def fmt_cm(extents):
+    return " x ".join(f"{x * 100:.1f}" for x in extents)
+
+
+def process_video(model, vid, wd, frames, prompts, ocfg):
+    K = common.load_intrinsics(wd)
+    masks = common.load_work_masks(wd)
+    obj_masks = masks["object"]
+    depth_all = common.load_depth(wd)
+    trials = anchor_candidates(obj_masks, masks["hand"], prompts, int(ocfg.get("anchor_trials", 1)))
+
+    # reconstruct every candidate frame, keep the best mesh-vs-mask IoU
+    best, tried = None, []
+    for t, how in trials:
+        mesh, raw, axes, scores, score = reconstruct(model, common.read_rgb(frames[t]), obj_masks[t],
+                                                     np.asarray(depth_all[t]), K, ocfg)
+        tried.append({"frame": t, "how": how, "iou": score,
+                      "extents_cm": [round(x * 100, 1) for x in mesh.extents]})
+        if len(trials) > 1:
+            print(f"   {vid} trial frame {t} ({how}): IoU {score:.2f}, size {fmt_cm(mesh.extents)} cm")
+        if best is None or score > best[-1]:
+            best = (t, how, mesh, raw, axes, scores, score)
+    t, how, mesh, raw, axes, scores, score = best
+
+    raw.export(os.path.join(wd, "object_raw.ply"))
+    c = mesh.centroid.copy()                       # area-weighted surface centroid
+    mesh.vertices -= c                              # object frame: camera axes, centroid at 0
+    mesh.export(os.path.join(wd, "object_mesh.ply"))
+
+    d_mask = np.asarray(depth_all[t])[obj_masks[t]].astype(np.float32)
+    moge_z = float(np.median(d_mask[d_mask > 0])) if (d_mask > 0).any() else float("nan")
+    info = {"frame": t, "frame_choice": how, "R": np.eye(3).tolist(), "t": c.tolist(),
+            "iou": float(score), "extents_m": mesh.extents.tolist(), "faces": int(len(mesh.faces)),
+            "watertight": bool(mesh.is_watertight), "glb_axes": axes, "candidate_iou": scores,
+            "moge_depth_in_mask": moge_z, "trials": tried}
+    with open(os.path.join(wd, "object_anchor.json"), "w") as f:
+        json.dump(info, f, indent=1)
+    print(f"{vid}: anchor frame {t} ({how}) | size {fmt_cm(mesh.extents)} cm | "
+          f"{len(mesh.faces)} faces, closed={mesh.is_watertight} | "
+          f"IoU with mask {score:.2f} | depth {c[2]:.2f} m (MoGe in mask {moge_z:.2f} m) | axes '{axes}'")
+    if score < 0.5:
+        print("   WARNING low IoU; candidate IoUs: "
+              + ", ".join(f"{k}={v:.2f}" for k, v in sorted(scores.items(), key=lambda x: -x[1])[:4]))
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--videos", nargs="*")
-    args = ap.parse_args()
-    cfg = common.load_config()
+    args, cfg = common.setup_step(__doc__)
     ocfg = cfg["object"]
-    common.seed_everything(cfg["seed"])
     make_deterministic()
     all_prompts = common.load_prompts(cfg)
+    model = load_sam3d(ocfg)
 
-    sdir = os.path.join(common.ROOT, ocfg["sam3d_dir"])
-    sys.path.insert(0, os.path.join(sdir, "notebook"))
-    sys.path.insert(0, sdir)
-    from inference import Inference
-    model = Inference(os.path.join(sdir, ocfg["sam3d_config"]), compile=False)
-
-    for vid in common.list_videos(cfg, args.videos):
-        wd = common.work_dir(cfg, vid)
-        if not os.path.exists(os.path.join(wd, "depth.npy")):
-            print(f"{vid}: skipped, run steps 1-2 first")
-            continue
-        K = np.array(json.load(open(os.path.join(wd, "intrinsics.json")))["K"])
-        masks = common.load_masks(os.path.join(wd, "masks.npz"))
-        obj_masks = masks["object"]
-        trials = anchor_candidates(obj_masks, masks["hand"], all_prompts.get(vid, {}),
-                                   int(ocfg.get("anchor_trials", 1)))
-        depth_all = np.load(os.path.join(wd, "depth.npy"), mmap_mode="r")
-        frames = common.frame_paths(cfg, vid)
-        best, tried = None, []
-        for t, how in trials:
-            res = reconstruct(model, common.read_rgb(frames[t]), obj_masks[t],
-                              np.asarray(depth_all[t]), K, ocfg)
-            tried.append({"frame": t, "how": how, "iou": res[4],
-                          "extents_cm": [round(x * 100, 1) for x in res[0].extents]})
-            if len(trials) > 1:
-                print(f"   {vid} trial frame {t} ({how}): IoU {res[4]:.2f}, size "
-                      + " x ".join(f"{x * 100:.1f}" for x in res[0].extents) + " cm")
-            if best is None or res[4] > best[1][4]:
-                best = ((t, how), res)
-        (t, how), (mesh, raw, frame_used, scores, score) = best
-        mask, depth = obj_masks[t], np.asarray(depth_all[t])
-        raw.export(os.path.join(wd, "object_raw.ply"))
-        c = mesh.centroid.copy()                       # area-weighted surface centroid
-        mesh.vertices -= c                              # object frame: camera axes, centroid at 0
-        mesh.export(os.path.join(wd, "object_mesh.ply"))
-
-        d_mask = depth[mask].astype(np.float32)
-        moge_z = float(np.median(d_mask[d_mask > 0])) if (d_mask > 0).any() else float("nan")
-        size = mesh.extents
-        info = {"frame": t, "frame_choice": how, "R": np.eye(3).tolist(), "t": c.tolist(),
-                "iou": float(score), "extents_m": size.tolist(), "faces": int(len(mesh.faces)),
-                "watertight": bool(mesh.is_watertight), "glb_axes": frame_used, "candidate_iou": scores, "moge_depth_in_mask": moge_z,
-                "trials": tried}
-        with open(os.path.join(wd, "object_anchor.json"), "w") as f:
-            json.dump(info, f, indent=1)
-        print(f"{vid}: anchor frame {t} ({how}) | size {size[0]*100:.1f} x {size[1]*100:.1f} x "
-              f"{size[2]*100:.1f} cm | {len(mesh.faces)} faces, closed={mesh.is_watertight} | "
-              f"IoU with mask {score:.2f} | depth {c[2]:.2f} m (MoGe in mask {moge_z:.2f} m) | axes '{frame_used}'")
-        if score < 0.5:
-            print("   WARNING low IoU; candidate IoUs: "
-                  + ", ".join(f"{k}={v:.2f}" for k, v in sorted(scores.items(), key=lambda x: -x[1])[:4]))
+    needs = ["masks.npz", "intrinsics.json", "depth.npy"]
+    for vid, wd in common.ready_videos(cfg, args.videos, needs, "run steps 1-2 first"):
+        process_video(model, vid, wd, common.frame_paths(cfg, vid), all_prompts.get(vid, {}), ocfg)
 
 
 if __name__ == "__main__":
